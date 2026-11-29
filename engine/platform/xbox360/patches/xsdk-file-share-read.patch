@@ -1,0 +1,17 @@
+diff --git a/src/file.c b/src/file.c
+index cecde16..85812c7 100644
+--- a/src/file.c
++++ b/src/file.c
+@@ -197,8 +197,11 @@ int openat(int dir_fd, const char *path, int flags, ...)
+ 	const bool directory = (flags & O_DIRECTORY) != 0;
+ 	IO_STATUS_BLOCK io_status;
+ 	HANDLE handle;
++	// Read-only opens let other readers in (FILE_SHARE_READ), as the Windows C runtime does: a title can hash a file
++	// it is also streaming. Writers stay exclusive. (FortniteS1 updater fix, Made by Claude)
++	const uint32_t share = (flags & O_ACCMODE) == O_RDONLY && !directory ? FILE_SHARE_READ : 0;
+ 	const NTSTATUS status = NtCreateFile(&handle, access_from_flags(flags) | SYNCHRONIZE, &attributes, &io_status, NULL,
+-		FILE_ATTRIBUTE_NORMAL, 0, disposition_from_flags(flags),
++		FILE_ATTRIBUTE_NORMAL, share, disposition_from_flags(flags),
+ 		FILE_SYNCHRONOUS_IO_NONALERT | (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE));
+ 	if (!NT_SUCCESS(status)) {
+ 		release_slot(file);

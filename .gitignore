@@ -1,0 +1,10 @@
+build/
+games/*/build/
+__pycache__/
+*.pyc
+*.pfx
+*.exe
+*.xex
+*.elf
+toolchain/
+tools/local.env

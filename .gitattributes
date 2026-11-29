@@ -1,0 +1,7 @@
+# Keep LF everywhere: sh scripts and Makefiles break with CRLF (core.autocrlf on Windows).
+* text=auto eol=lf
+*.png binary
+*.ps1 text eol=crlf
+*.glb binary
+*.dds binary
+*.ttf binary

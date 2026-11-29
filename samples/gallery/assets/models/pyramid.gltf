@@ -1,0 +1,120 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "Engine360 gallery"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "scale": [
+    1.2,
+    1.2,
+    1.2
+   ],
+   "children": [
+    1
+   ]
+  },
+  {
+   "mesh": 0,
+   "translation": [
+    0,
+    0.1,
+    0
+   ],
+   "rotation": [
+    0,
+    0.3826834323650898,
+    0,
+    0.9238795325112867
+   ]
+  }
+ ],
+ "meshes": [
+  {
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "TEXCOORD_0": 1
+     },
+     "material": 0
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 0
+    },
+    "baseColorFactor": [
+     1,
+     1,
+     1,
+     1
+    ]
+   }
+  }
+ ],
+ "textures": [
+  {
+   "source": 0
+  }
+ ],
+ "images": [
+  {
+   "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAS0lEQVR4nGP8daeCgZaAiaamMwwHCxg/RLnR1AImmprOMBwsYBzNB4TAaD4gCEbzwQgIIiZaW8A4Wh8QAqP1AUEwmg9GQBAx0doCABIzD7EcC7hgAAAAAElFTkSuQmCC"
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 360,
+   "uri": "data:application/octet-stream;base64,AAAAPwAAAAAAAAC/AAAAvwAAAAAAAAC/AAAAAAAAgD8AAAAAAAAAPwAAAAAAAAA/AAAAPwAAAAAAAAC/AAAAAAAAgD8AAAAAAAAAvwAAAAAAAAA/AAAAPwAAAAAAAAA/AAAAAAAAgD8AAAAAAAAAvwAAAAAAAAC/AAAAvwAAAAAAAAA/AAAAAAAAgD8AAAAAAAAAvwAAAAAAAAC/AAAAPwAAAAAAAAC/AAAAPwAAAAAAAAA/AAAAvwAAAAAAAAC/AAAAPwAAAAAAAAA/AAAAvwAAAAAAAAA/AACAPwAAgD8AAAAAAACAPwAAAD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAAAAAAIA/AACAPwAAAAAAAIA/"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 216
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 216,
+   "byteLength": 144
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 18,
+   "type": "VEC3",
+   "min": [
+    -0.5,
+    0,
+    -0.5
+   ],
+   "max": [
+    0.5,
+    1,
+    0.5
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 18,
+   "type": "VEC2"
+  }
+ ]
+}
