@@ -674,6 +674,8 @@ std::vector<XsdkVertexElement> currentLayout(uint32_t strides[4]) {
             case D3DDECLTYPE_UBYTE4: x.format = XSDK_VERTEX_UBYTE4; break;
             case D3DDECLTYPE_SHORT2: x.format = XSDK_VERTEX_SHORT2; break;
             case D3DDECLTYPE_SHORT4: x.format = XSDK_VERTEX_SHORT4; break;
+            case D3DDECLTYPE_SHORT2N: x.format = XSDK_VERTEX_SHORT2N; break;
+            case D3DDECLTYPE_SHORT4N: x.format = XSDK_VERTEX_SHORT4N; break;
             default: x.format = XSDK_VERTEX_FLOAT4; break;
         }
         out.push_back(x);

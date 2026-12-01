@@ -297,8 +297,8 @@ ID3D11InputLayout* layoutFor(const D3D11ShaderEntry* vs) {
                 case D3DDECLTYPE_FLOAT4: d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
                 case D3DDECLTYPE_D3DCOLOR: d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
                 case D3DDECLTYPE_UBYTE4N: case D3DDECLTYPE_UBYTE4: d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;  // UBYTE4: 0..1, not 0..255
-                case D3DDECLTYPE_SHORT2: d.Format = DXGI_FORMAT_R16G16_SNORM; break;   // approximation: -1..1
-                case D3DDECLTYPE_SHORT4: d.Format = DXGI_FORMAT_R16G16B16A16_SNORM; break;
+                case D3DDECLTYPE_SHORT2: case D3DDECLTYPE_SHORT2N: d.Format = DXGI_FORMAT_R16G16_SNORM; break;   // approximation: -1..1
+                case D3DDECLTYPE_SHORT4: case D3DDECLTYPE_SHORT4N: d.Format = DXGI_FORMAT_R16G16B16A16_SNORM; break;
                 default: continue;
             }
             d.InputSlot = e.Stream;

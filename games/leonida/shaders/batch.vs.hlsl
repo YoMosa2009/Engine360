@@ -1,0 +1,15 @@
+// Compact 16-byte world-space batch vertex shader (HLSL twin of batch.vert).
+// c0-c3 ViewProj (row-major, row vectors: v * M), c4 BatchCenter (xyz = centre, w = uvScale), c5 BatchHalfExt (xyz = halfExt).
+row_major float4x4 ViewProj : register(c0);
+float4 BatchCenter : register(c4);
+float4 BatchHalfExt : register(c5);
+struct I { float4 p : POSITION; float4 n : NORMAL; float2 uv : TEXCOORD0; };
+struct O { float4 p : POSITION; float3 n : TEXCOORD0; float2 uv : TEXCOORD1; };
+O main(I i) {
+    O o;
+    float3 wp = BatchCenter.xyz + i.p.xyz * BatchHalfExt.xyz;
+    o.p = mul(float4(wp, 1.0), ViewProj);
+    o.n = i.n.xyz * 2.0 - 1.0;
+    o.uv = i.uv * BatchCenter.w;
+    return o;
+}
