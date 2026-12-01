@@ -1,12 +1,16 @@
-// Leonida_X360: Engine360 Xbox 360 port.
-//   Streams a real Leonida district as 512 m tiles (tools/district_export.py -> data/tiles/*.e3i),
-//   keeps a 3x3 tile window resident, and draws it as compact 16-byte world-space batches:
-//   material batches use 64 m cells, close-range 64 m HD/LOD terrain merges by material around
-//   the player over continuous 1024-texel stitched ground, and outer far proxies batch by 256 m quadrants.
+// Leonida_X360: Engine360 Xbox 360 port (Milestone 36).
+//   Streams a real Leonida district as 512 m tiles (data/tiles/*.e3i) with GTA V-style
+//   3-tier world hierarchy (128 m merged clean HD/LOD meshes -> Rockstar SLOD skyline ->
+//   per-face palette massing), 64 m close-range HD/LOD road patches over 1024-texel terrain,
+//   8x anisotropic filtering with VRAM window eviction, Leonida timecycle hemisphere lighting +
+//   sky gradient + coastal atmospheric haze, articulated Lucia/Jason locomotion, drivable
+//   Leonida vehicles, and an authentic ttdb_ui.ttpf radar + character HUD.
 //
-//   Left stick / WASD: drive across the district      Right stick / arrows: orbit
-//   A / Space: jump (sound + rumble)      X: cycle the HUD       Back / Esc: quit
-#include <e360/draw.h>  // e360.h + math.h + 2D/text/model helpers
+//   Left stick / WASD: move / steer         Right stick / arrows: orbit camera
+//   RT / LT (or W / S in car): gas / brake  Y / Q: enter or exit vehicle
+//   LB: switch Lucia <-> Jason              A / Space: jump      RB: sprint / handbrake
+//   X / E: cycle HUD mode                   Back / Esc: quit
+#include <e360/draw.h>
 #include <e360/util/sphere_cull_tree.h>
 #include <e360/util/world_lod.h>
 
@@ -25,27 +29,26 @@ using namespace e360;
 namespace {
 
 // ---- Tunables -------------------------------------------------------------
-constexpr float kTileSize = 512.0f;       // <GridAtlasInfo> grid step
-constexpr int kTileRadius = 1;            // 3x3 resident window
-constexpr int kTileBias = 1024;           // stableWorldTile indexes from 0; the map uses negative tiles
-constexpr unsigned kDrawBudget = 900;     // docs/XBOX360_OPTIMIZATION_PLAN.md: <= 900 draws/frame
+constexpr float kTileSize = 512.0f;         // <GridAtlasInfo> grid step
+constexpr int kTileRadius = 1;              // 3x3 resident window
+constexpr int kTileBias = 1024;             // stableWorldTile indexes from 0; the map uses negative tiles
+constexpr unsigned kDrawBudget = 900;       // <= 900 draws/frame Xbox 360 target
 constexpr unsigned kLodCount = 3;
 constexpr float kFarPlane = 900.0f;
-constexpr float kCellSize = 64.0f;        // fallback ground grid step
-constexpr float kBoxCellSize = 192.0f;    // coarse cell size for untextured fallback boxes
-constexpr float kOuterFarCellSize = 256.0f;// quadrant size for outer (!inNearWindow) far proxy boxes
-constexpr float kTexCellSize = 64.0f;     // cell width for mesh and proxy LOD
-constexpr int kNearCellRadius = 2;        // 5x5 cells resident around the player
-constexpr int kCloseTerrainRadius = 1;    // 3x3 64 m HD/LOD terrain cells merged around the player
-constexpr float kSmallLodDist = 60.0f;    // untextured boxes at or below this lodDist batch separately
-constexpr size_t kBatchMaxVerts = 65535;  // 16-bit indices
-constexpr float kMeshLodDist = 76.0f;     // cell-center distance for full materials
+constexpr float kCellSize = 64.0f;          // fallback ground grid step
+constexpr float kBoxCellSize = 192.0f;      // coarse cell size for grounded fallback massing
+constexpr float kOuterFarCellSize = 256.0f; // quadrant size for outer (!inNearWindow) far proxy boxes
+constexpr float kTexCellSize = 64.0f;       // streaming step for resident near-mesh window
+constexpr int kNearCellRadius = 2;          // 5x5 64 m cells (320x320 m) resident around the player
+constexpr int kCloseTerrainRadius = 1;      // 3x3 64 m HD/LOD terrain cells merged around the player
+constexpr float kSmallLodDist = 60.0f;      // fallback boxes at or below this lodDist batch separately
+constexpr size_t kBatchMaxVerts = 65535;    // 16-bit indices
+constexpr float kPropMeshRange = 105.0f;
 constexpr float kDefaultUvScale = 16.0f;
-
 
 struct Vertex { float px, py, pz, nx, ny, nz, u, v; };
 
-// 16-byte GPU vertex for all world batches (50% smaller than 32-byte float8; matches Xenos ENDIAN_8IN32 & D3D11):
+// 16-byte GPU vertex for all world batches (matches Xenos ENDIAN_8IN32 & D3D11):
 //   w[0..1]: SHORT4N position in [-1, 1] relative to batch centre/halfExt
 //   w[2]:    UBYTE4N world-space normal (n * 0.5 + 0.5)
 //   w[3]:    SHORT2N UV divided by per-batch uvScale (BatchCenter.w)
@@ -169,7 +172,6 @@ struct Inst {
     uint8_t lod = 0xFF;
 };
 
-// Real archetype mesh (`E3P3` multi-part: positions + normals + UVs + per-part u64 colour texture hash; `E3P2`/`E3P1` fallback).
 struct MeshPart {
     uint32_t firstIdx = 0;
     uint32_t idxCount = 0;
@@ -191,17 +193,40 @@ struct CellBatch {
     IDirect3DIndexBuffer9* ib = nullptr;
     IDirect3DTexture9* tex = nullptr;
     unsigned vertices = 0, triangles = 0, instances = 0;
-    Vec3 center;             // world bounding sphere
+    Vec3 center;
     float radius = 0;
-    float reach = 0;         // draw distance: largest (lodDist * 4 + 24) in the batch
-    float lodX = 0, lodZ = 0;// cell centre for seamless near-mesh <-> far-box switching
-    float meshRange = kMeshLodDist;
+    float reach = 0;
+    float lodX = 0, lodZ = 0;
+    float meshRange = kPropMeshRange;
     bool blended = false;
     BatchLodMode lodMode = kBatchAlways;
-    bool cutout = false;     // true for DXT5 alpha-cutout batches (foliage, fences, decals)
-    Vec4 centerScale{0, 0, 0, kDefaultUvScale}; // VS c4: xyz = AABB centre, w = uvScale
-    Vec4 halfExt{1, 1, 1, 0};                   // VS c5: xyz = AABB half-extent
+    bool cutout = false;
+    bool isSkyline = false;
+    Vec4 centerScale{0, 0, 0, kDefaultUvScale};
+    Vec4 halfExt{1, 1, 1, 0};
     Vec4 tint{1, 1, 1, 1};
+};
+
+struct CharRig {
+    Model* full = nullptr;
+    Model* torso = nullptr;
+    Model* larm = nullptr;
+    Model* rarm = nullptr;
+    Model* lleg = nullptr;
+    Model* rleg = nullptr;
+    float shX = 0.165f, shY = 1.40f, hipX = 0.092f, hipY = 0.91f, height = 1.78f;
+    bool articulated() const { return torso && larm && rarm && lleg && rleg; }
+};
+
+struct ParkedVehicle {
+    const char* label = "COMET";
+    Model* model = nullptr;
+    Vec3 pos{0, 0, 0};
+    float yaw = 0.0f;
+    float speed = 0.0f;
+    float steer = 0.0f;
+    uint32_t blipColor = 0xFFFF3858u;
+    bool groundedOnce = false;
 };
 
 inline Vec3 transformDir(Vec3 d, const Mat4& m) {
@@ -388,8 +413,25 @@ void frustumPlanes(const Mat4& vp, float planes[6][4]) {
 }  // namespace
 
 class LeonidaGame : public Game {
-    Mesh cube, lodMesh[kLodCount];
-    Model* playerModel = nullptr;
+    Mesh cube, shadowQuad, lodMesh[kLodCount];
+    CharRig chars[2];
+    int activeChar = 0; // 0 = Lucia, 1 = Jason
+
+    std::vector<ParkedVehicle> vehicles;
+    int activeVehicle = -1;
+
+    // Original Leonida Scaleform vector fonts (from data.rpf[6][2] gfxfontlib_efigs)
+    Font* fontArtDeco = nullptr;
+    Font* fontRobin = nullptr;
+    Font* fontPricedown = nullptr;
+
+    // Original Leonida UI sprites extracted from ttdb_ui.ttpf + soft contact shadow
+    IDirect3DTexture9* uiPortrait[2] = {nullptr, nullptr};
+    IDirect3DTexture9* uiFlamingo = nullptr;
+    IDirect3DTexture9* uiWeapon = nullptr;
+    IDirect3DTexture9* uiDrive = nullptr;
+    IDirect3DTexture9* uiPlate = nullptr;
+    IDirect3DTexture9* blobShadow = nullptr;
 
     IDirect3DVertexDeclaration9* decl = nullptr;
     IDirect3DVertexDeclaration9* batchDecl = nullptr;
@@ -409,6 +451,7 @@ class LeonidaGame : public Game {
     std::unordered_map<uint32_t, ArchMesh*> meshCache;
     std::unordered_set<uint32_t> meshManifest;
     std::unordered_map<uint64_t, IDirect3DTexture9*> worldTexCache;
+    std::unordered_set<uint64_t> activeWorldTex;
     std::unordered_set<uint64_t> texManifest;
     std::unordered_set<uint64_t> cutoutTexSet;
     bool manifestRead = false, manifestOk = false;
@@ -423,8 +466,17 @@ class LeonidaGame : public Game {
     std::unordered_map<uint64_t, IDirect3DTexture9*> terrainSheetTexCache;
     bool closeTerrainRead = false;
 
+    // Rockstar SLOD city-block skyline layer (data/skyline/)
+    std::unordered_map<uint64_t, std::vector<std::string>> skyPatchFiles;
+    std::unordered_map<std::string, ArchMesh*> skyPatchMeshCache;
+    std::unordered_map<uint64_t, IDirect3DTexture9*> skyTexCache;
+    std::unordered_set<uint64_t> skyTexManifest;
+    std::unordered_set<uint64_t> skyCutoutSet;
+    bool skylineRead = false;
+
     IDirect3DTexture9* proxyPalette = nullptr;
     std::unordered_map<uint64_t, unsigned> proxySlots;
+    std::unordered_map<uint32_t, uint64_t> archMajorTex;
     unsigned paletteWidth = 1;
 
     void loadProxyPalette() {
@@ -442,6 +494,16 @@ class LeonidaGame : public Game {
                            (uint32_t(bytes[i+9]) << 8) | bytes[i+10];
         }
         proxyPalette = createTexture(paletteWidth, paletteWidth, colors.data());
+
+        std::vector<uint8_t> mbytes;
+        if (readFile("meshes/major_tex.bin", mbytes) && mbytes.size() >= 12) {
+            archMajorTex.reserve(mbytes.size() / 12);
+            for (size_t i = 0; i + 12 <= mbytes.size(); i += 12) {
+                uint32_t h32 = rdU32(&mbytes[i]);
+                uint64_t th = rdU64(&mbytes[i + 4]);
+                archMajorTex[h32] = th;
+            }
+        }
     }
 
     static int hexDigit(char c) {
@@ -449,6 +511,33 @@ class LeonidaGame : public Game {
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
+    }
+
+    static void parseHexTexManifest(const std::vector<uint8_t>& bytes,
+                                    std::unordered_set<uint64_t>& outAll,
+                                    std::unordered_set<uint64_t>& outCut) {
+        size_t i = 0;
+        while (i < bytes.size()) {
+            size_t e = i;
+            while (e < bytes.size() && bytes[e] != '\n' && bytes[e] != '\r') e++;
+            if (e - i >= 16 && bytes[i] != '#') {
+                uint64_t h = 0;
+                bool ok = true;
+                for (size_t k = i; k < i + 16 && ok; k++) {
+                    int d = hexDigit(char(bytes[k]));
+                    if (d < 0) ok = false;
+                    else h = (h << 4) | uint64_t(d);
+                }
+                if (ok) {
+                    outAll.insert(h);
+                    size_t c = i + 16;
+                    while (c < e && (bytes[c] == ' ' || bytes[c] == '\t')) c++;
+                    if (c < e && bytes[c] == '1') outCut.insert(h);
+                }
+            }
+            i = e + 1;
+            if (i < bytes.size() && bytes[i - 1] == '\r' && bytes[i] == '\n') i++;
+        }
     }
 
     void readMeshManifest() {
@@ -479,57 +568,14 @@ class LeonidaGame : public Game {
         std::vector<uint8_t> bytes;
         if (!readFile("textures/world/textures.txt", bytes)) return;
         texManifestOk = true;
-        size_t i = 0;
-        while (i < bytes.size()) {
-            size_t e = i;
-            while (e < bytes.size() && bytes[e] != '\n' && bytes[e] != '\r') e++;
-            if (e - i >= 16 && bytes[i] != '#') {
-                uint64_t h = 0;
-                bool ok = true;
-                for (size_t k = i; k < i + 16 && ok; k++) {
-                    int d = hexDigit(char(bytes[k]));
-                    if (d < 0) ok = false;
-                    else h = (h << 4) | uint64_t(d);
-                }
-                if (ok) {
-                    texManifest.insert(h);
-                    size_t c = i + 16;
-                    while (c < e && (bytes[c] == ' ' || bytes[c] == '\t')) c++;
-                    if (c < e && bytes[c] == '1') cutoutTexSet.insert(h);
-                }
-            }
-            i = e + 1;
-            if (i < bytes.size() && bytes[i - 1] == '\r' && bytes[i] == '\n') i++;
-        }
+        parseHexTexManifest(bytes, texManifest, cutoutTexSet);
     }
 
     void readCloseTerrainManifests() {
         closeTerrainRead = true;
         std::vector<uint8_t> tbytes;
-        if (readFile("terrain/close_textures.txt", tbytes)) {
-            size_t i = 0;
-            while (i < tbytes.size()) {
-                size_t e = i;
-                while (e < tbytes.size() && tbytes[e] != '\n' && tbytes[e] != '\r') e++;
-                if (e - i >= 16 && tbytes[i] != '#') {
-                    uint64_t h = 0;
-                    bool ok = true;
-                    for (size_t k = i; k < i + 16 && ok; k++) {
-                        int d = hexDigit(char(tbytes[k]));
-                        if (d < 0) ok = false;
-                        else h = (h << 4) | uint64_t(d);
-                    }
-                    if (ok) {
-                        closeTexManifest.insert(h);
-                        size_t c = i + 16;
-                        while (c < e && (tbytes[c] == ' ' || tbytes[c] == '\t')) c++;
-                        if (c < e && tbytes[c] == '1') closeCutoutSet.insert(h);
-                    }
-                }
-                i = e + 1;
-                if (i < tbytes.size() && tbytes[i - 1] == '\r' && tbytes[i] == '\n') i++;
-            }
-        }
+        if (readFile("terrain/close_textures.txt", tbytes))
+            parseHexTexManifest(tbytes, closeTexManifest, closeCutoutSet);
         std::vector<uint8_t> pbytes;
         if (readFile("terrain/close_patches.txt", pbytes)) {
             size_t i = 0;
@@ -540,12 +586,35 @@ class LeonidaGame : public Game {
                     std::string line(reinterpret_cast<const char*>(&pbytes[i]), e - i);
                     int cx = 0, cz = 0, isHd = 0;
                     char fname[96] = {};
-                    if (sscanf(line.c_str(), "%d %d %95s %d", &cx, &cz, fname, &isHd) >= 3) {
+                    if (sscanf(line.c_str(), "%d %d %95s %d", &cx, &cz, fname, &isHd) >= 3)
                         closePatchFiles[solidKey(cx, cz)].push_back(std::string("terrain/") + fname);
-                    }
                 }
                 i = e + 1;
                 if (i < pbytes.size() && pbytes[i - 1] == '\r' && pbytes[i] == '\n') i++;
+            }
+        }
+    }
+
+    void readSkylineManifests() {
+        skylineRead = true;
+        std::vector<uint8_t> tbytes;
+        if (readFile("skyline/skyline_textures.txt", tbytes))
+            parseHexTexManifest(tbytes, skyTexManifest, skyCutoutSet);
+        std::vector<uint8_t> sbytes;
+        if (readFile("skyline/skyline.txt", sbytes)) {
+            size_t i = 0;
+            while (i < sbytes.size()) {
+                size_t e = i;
+                while (e < sbytes.size() && sbytes[e] != '\n' && sbytes[e] != '\r') e++;
+                if (e > i && sbytes[i] != '#') {
+                    std::string line(reinterpret_cast<const char*>(&sbytes[i]), e - i);
+                    int tx = 0, tz = 0;
+                    char fname[96] = {};
+                    if (sscanf(line.c_str(), "%d %d %95s", &tx, &tz, fname) == 3)
+                        skyPatchFiles[solidKey(tx, tz)].push_back(std::string("skyline/") + fname);
+                }
+                i = e + 1;
+                if (i < sbytes.size() && sbytes[i - 1] == '\r' && sbytes[i] == '\n') i++;
             }
         }
     }
@@ -577,6 +646,36 @@ class LeonidaGame : public Game {
             m = nullptr;
         }
         closePatchMeshCache[relPath] = m;
+        return m;
+    }
+
+    IDirect3DTexture9* skyTexFor(uint64_t texHash) {
+        if (!texHash) return nullptr;
+        auto it = skyTexCache.find(texHash);
+        if (it != skyTexCache.end()) return it->second;
+        if (!skylineRead) readSkylineManifests();
+        if (!skyTexManifest.count(texHash)) {
+            skyTexCache[texHash] = nullptr;
+            return nullptr;
+        }
+        char path[80];
+        snprintf(path, sizeof path, "skyline/tex/%08x%08x.dds",
+                 unsigned(texHash >> 32), unsigned(texHash & 0xFFFFFFFFu));
+        IDirect3DTexture9* t = loadTexture(path);
+        if (t) texturesLoaded++;
+        skyTexCache[texHash] = t;
+        return t;
+    }
+
+    const ArchMesh* skyPatchMeshFor(const std::string& relPath) {
+        auto it = skyPatchMeshCache.find(relPath);
+        if (it != skyPatchMeshCache.end()) return it->second;
+        ArchMesh* m = new ArchMesh;
+        if (!loadArchMesh(relPath.c_str(), *m)) {
+            delete m;
+            m = nullptr;
+        }
+        skyPatchMeshCache[relPath] = m;
         return m;
     }
 
@@ -645,10 +744,13 @@ class LeonidaGame : public Game {
             sd.hi[0] = fmaxf(sd.hi[0], c.x), sd.hi[1] = fmaxf(sd.hi[1], c.y), sd.hi[2] = fmaxf(sd.hi[2], c.z);
         }
         const float w = sd.hi[0] - sd.lo[0], h = sd.hi[1] - sd.lo[1], dpt = sd.hi[2] - sd.lo[2];
-        if (h < 0.4f || (w < 0.4f && dpt < 0.4f) || (w > 200.0f && dpt > 200.0f)) return;
+        if (h < 0.5f || (w < 0.45f && dpt < 0.45f) || w > 42.0f || dpt > 42.0f || (w * dpt) > 900.0f) return;
+        if (fmaxf(w, dpt) > 26.0f && h < 6.0f) return;
+        const float gMid = groundAt((sd.lo[0] + sd.hi[0]) * 0.5f, (sd.lo[2] + sd.hi[2]) * 0.5f);
+        if (sd.lo[1] > gMid + 2.2f) return;
         const int x0 = int(floorf(sd.lo[0] / kSolidCell)), x1 = int(floorf(sd.hi[0] / kSolidCell));
         const int z0 = int(floorf(sd.lo[2] / kSolidCell)), z1 = int(floorf(sd.hi[2] / kSolidCell));
-        if ((x1 - x0 + 1) * (z1 - z0 + 1) > 64) return;
+        if ((x1 - x0 + 1) * (z1 - z0 + 1) > 25) return;
         for (int cz = z0; cz <= z1; cz++)
             for (int cx = x0; cx <= x1; cx++) solids[solidKey(cx, cz)].push_back(sd);
     }
@@ -674,7 +776,6 @@ class LeonidaGame : public Game {
                 if (it == solids.end()) continue;
                 for (const Solid& sd : it->second) {
                     const float w = sd.hi[0] - sd.lo[0], h = sd.hi[1] - sd.lo[1], dpt = sd.hi[2] - sd.lo[2];
-                    // Only clip against substantial walls/buildings; ignore thin poles and low props
                     if (h < 1.8f || fmaxf(w, dpt) < 2.0f) continue;
                     float t0 = 0.0f, t1 = bestT;
                     bool hit = true;
@@ -691,7 +792,6 @@ class LeonidaGame : public Game {
                             if (t0 > t1) { hit = false; break; }
                         }
                     }
-                    // Ignore boxes that already enclose the player pivot
                     if (hit && t0 > 0.03f && t0 < bestT) bestT = t0;
                 }
             }
@@ -703,26 +803,26 @@ class LeonidaGame : public Game {
         return desiredEye;
     }
 
-    float collide(Vec3& p) {
+    float collideRadius(Vec3& p, float rad, float halfH) {
         float floorY = groundAt(p.x, p.z);
-        const float feet = p.y - kPlayerHalfH;
+        const float feet = p.y - halfH;
         const int cx = int(floorf(p.x / kSolidCell)), cz = int(floorf(p.z / kSolidCell));
         for (int dz = -1; dz <= 1; dz++)
             for (int dx = -1; dx <= 1; dx++) {
                 auto it = solids.find(solidKey(cx + dx, cz + dz));
                 if (it == solids.end()) continue;
                 for (const Solid& sd : it->second) {
-                    if (p.x + kPlayerRadius <= sd.lo[0] || p.x - kPlayerRadius >= sd.hi[0] ||
-                        p.z + kPlayerRadius <= sd.lo[2] || p.z - kPlayerRadius >= sd.hi[2])
+                    if (p.x + rad <= sd.lo[0] || p.x - rad >= sd.hi[0] ||
+                        p.z + rad <= sd.lo[2] || p.z - rad >= sd.hi[2])
                         continue;
                     if (feet >= sd.hi[1] - kStepUp) {
                         if (p.x >= sd.lo[0] && p.x <= sd.hi[0] && p.z >= sd.lo[2] && p.z <= sd.hi[2])
                             floorY = fmaxf(floorY, sd.hi[1]);
                         continue;
                     }
-                    if (p.y + kPlayerHalfH <= sd.lo[1]) continue;
-                    const float pushL = (p.x + kPlayerRadius) - sd.lo[0], pushR = sd.hi[0] - (p.x - kPlayerRadius);
-                    const float pushB = (p.z + kPlayerRadius) - sd.lo[2], pushF = sd.hi[2] - (p.z - kPlayerRadius);
+                    if (p.y + halfH <= sd.lo[1]) continue;
+                    const float pushL = (p.x + rad) - sd.lo[0], pushR = sd.hi[0] - (p.x - rad);
+                    const float pushB = (p.z + rad) - sd.lo[2], pushF = sd.hi[2] - (p.z - rad);
                     const float m = fminf(fminf(pushL, pushR), fminf(pushB, pushF));
                     if (m == pushL) p.x -= pushL;
                     else if (m == pushR) p.x += pushR;
@@ -740,15 +840,18 @@ class LeonidaGame : public Game {
     int nearCellX = -9999, nearCellZ = -9999;
     int tilesLoaded = 0, tilesMissing = 0;
     unsigned statCandidates = 0, statDraws = 0, statTexDraws = 0, statCulledDist = 0, statInstances = 0, statTriangles = 0;
-    unsigned statBudgetSkipped = 0, statFarLod = 0;
+    unsigned statBudgetSkipped = 0, statFarLod = 0, statSkyDraws = 0;
     size_t statNodes = 0, batchBytes = 0;
     int hudMode = 1;
     float fpsSmoothed = 30.0f;
 
     Vec3 pos{-1118.0f, 6.0f, -86.0f}, vel{};
     float yaw = 0, camYaw = 0.0f, camPitch = 0.18f, rumbleLeft = 0;
+    float moveSpeed = 0.0f, animPhase = 0.0f, idleTime = 0.0f;
+    bool isGrounded = true;
     Vec3 autoWalkVel{0, 0, 0};
     bool hasAutoWalk = false;
+    bool autoDriveReq = false;
 
     Tile* tileAt(int tx, int tz) {
         for (Tile& t : tiles)
@@ -786,6 +889,18 @@ class LeonidaGame : public Game {
         });
     }
 
+    void groundParkedVehicles() {
+        for (size_t vi = 0; vi < vehicles.size(); ++vi) {
+            if (int(vi) == activeVehicle) continue;
+            ParkedVehicle& v = vehicles[vi];
+            const int vtx = int(floorf(v.pos.x / kTileSize)), vtz = int(floorf(v.pos.z / kTileSize));
+            if (terrainHeights.count(solidKey(vtx, vtz))) {
+                v.pos.y = groundAt(v.pos.x, v.pos.z);
+                v.groundedOnce = true;
+            }
+        }
+    }
+
     void rebuildNearCells(int ncx, int ncz) {
         nearCellX = ncx, nearCellZ = ncz;
         buildBatches(false);
@@ -812,11 +927,17 @@ class LeonidaGame : public Game {
         }
         buildBatches(true);
         rebuildCullTree();
+        groundParkedVehicles();
         log("leonida: window (%d,%d) resident=%u instances (%u real meshes [%u textured], %u boxes; %u meshes, %u textures loaded), "
             "%u archetypes -> %u batches, %u KiB geometry (16 B/v), tree=%u KiB",
             cx, cz, unsigned(resident.size()), meshInstances, texturedInstances, boxInstances,
             meshesLoaded, texturesLoaded, unsigned(residentArchs.size()), unsigned(batches.size()),
             unsigned(batchBytes / 1024), unsigned(cullTree.bytes() / 1024));
+    }
+
+    bool hasMesh(uint32_t nameHash) {
+        if (!manifestRead) readMeshManifest();
+        return manifestOk ? (meshManifest.count(nameHash) > 0) : (meshFor(nameHash) != nullptr);
     }
 
     const ArchMesh* meshFor(uint32_t nameHash) {
@@ -853,7 +974,7 @@ class LeonidaGame : public Game {
     void emitCompactBatch(const std::vector<Vertex>& v, const std::vector<uint16_t>& idx,
                           Vec3 lo, Vec3 hi, float reach, unsigned instCount,
                           IDirect3DTexture9* tex, Vec4 tint, BatchLodMode lodMode, float lodX, float lodZ,
-                          bool cutout = false, float meshRange = kMeshLodDist) {
+                          bool cutout = false, float meshRange = kPropMeshRange, bool isSkyline = false) {
         if (v.empty() || idx.empty()) return;
         Vec3 center = (lo + hi) * 0.5f;
         Vec3 half = (hi - lo) * 0.5f;
@@ -889,6 +1010,7 @@ class LeonidaGame : public Game {
         b.lodMode = lodMode;
         b.meshRange = meshRange;
         b.cutout = cutout;
+        b.isSkyline = isSkyline;
         b.lodX = lodX, b.lodZ = lodZ;
         b.centerScale = {center.x, center.y, center.z, uvScale};
         b.halfExt = {half.x, half.y, half.z, 0.0f};
@@ -918,8 +1040,6 @@ class LeonidaGame : public Game {
     void emitTerrainBatches() {
         if (!closeTerrainRead) readCloseTerrainManifests();
 
-        // 1. Collect close-range 64 m HD / LOD fallback patches in the 3x3 cell window around the player,
-        //    merging sub-parts across the window by (cutout, texHash) to preserve detail with minimal draws.
         struct ClosePartRef {
             bool cutout;
             uint64_t texHash;
@@ -993,9 +1113,7 @@ class LeonidaGame : public Game {
             ci = cj;
         }
 
-        // 2. Emit continuous 4 m stitched base terrain sheets across the 3x3 resident tiles.
-        //    Vertices strictly interior to active close-range 64 m cells depress by 0.55 m so coarse 4 m ramps
-        //    never poke through 3D road curbs/gutters while still sealing any open building foundations underneath.
+        // Emit continuous 4 m stitched base terrain sheets across the 3x3 resident tiles.
         for (int tz = windowZ - kTileRadius; tz <= windowZ + kTileRadius; ++tz) {
             for (int tx = windowX - kTileRadius; tx <= windowX + kTileRadius; ++tx) {
                 const uint64_t tkey = solidKey(tx, tz);
@@ -1062,6 +1180,126 @@ class LeonidaGame : public Game {
         }
     }
 
+    // Rockstar SLOD1/SLOD2 city-block skyline layer outside the 5x5 resident HD window,
+    // grouped into 4 directional quadrants so behind-camera skyline frustum-culls cleanly.
+    void emitSkylineBatches() {
+        if (!skylineRead) readSkylineManifests();
+        if (skyPatchFiles.empty()) return;
+
+        struct SkyPartRef {
+            uint8_t quad;
+            bool cutout;
+            bool usePalette;
+            uint64_t texKey;
+            IDirect3DTexture9* tex;
+            unsigned palSlot;
+            const ArchMesh* mesh;
+            uint16_t partIdx;
+        };
+        std::vector<SkyPartRef> skyRefs;
+
+        for (int dz = -kTileRadius; dz <= kTileRadius; ++dz) {
+            for (int dx = -kTileRadius; dx <= kTileRadius; ++dx) {
+                const int tx = windowX + dx, tz = windowZ + dz;
+                auto it = skyPatchFiles.find(solidKey(tx, tz));
+                if (it == skyPatchFiles.end()) continue;
+                const uint8_t quad = uint8_t((dx >= 0 ? 1 : 0) | (dz >= 0 ? 2 : 0));
+                for (const std::string& fpath : it->second) {
+                    const ArchMesh* m = skyPatchMeshFor(fpath);
+                    if (!m || m->parts.empty()) continue;
+                    for (size_t pi = 0; pi < m->parts.size(); ++pi) {
+                        const MeshPart& mp = m->parts[pi];
+                        if (mp.idxCount < 60) continue;
+                        bool cut = skyCutoutSet.count(mp.texHash) > 0;
+                        // Keep full .dds textures on major skyline facades (>= 450 tris); merge minor SLOD parts onto proxyPalette!
+                        if (!cut && proxyPalette && mp.idxCount < 1350) {
+                            auto pit = proxySlots.find(mp.texHash);
+                            unsigned slot = (pit != proxySlots.end()) ? pit->second : 0u;
+                            skyRefs.push_back({quad, false, true, 1ULL, proxyPalette, slot, m, uint16_t(pi)});
+                        } else {
+                            IDirect3DTexture9* tex = skyTexFor(mp.texHash);
+                            if (!tex) continue;
+                            skyRefs.push_back({quad, cut, false, mp.texHash, tex, 0u, m, uint16_t(pi)});
+                        }
+                    }
+                }
+            }
+        }
+
+        std::sort(skyRefs.begin(), skyRefs.end(), [](const SkyPartRef& a, const SkyPartRef& b) {
+            if (a.quad != b.quad) return a.quad < b.quad;
+            if (a.cutout != b.cutout) return a.cutout < b.cutout;
+            return a.texKey < b.texKey;
+        });
+
+        std::vector<Vertex> v;
+        std::vector<uint16_t> idx;
+        std::vector<int32_t> remap;
+        size_t si = 0;
+        while (si < skyRefs.size()) {
+            const uint8_t quad = skyRefs[si].quad;
+            const bool cut = skyRefs[si].cutout;
+            const uint64_t th = skyRefs[si].texKey;
+            IDirect3DTexture9* tex = skyRefs[si].tex;
+            v.clear();
+            idx.clear();
+            Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+            size_t sj = si;
+            for (; sj < skyRefs.size() && skyRefs[sj].quad == quad &&
+                   skyRefs[sj].cutout == cut && skyRefs[sj].texKey == th; ++sj) {
+                const ArchMesh* m = skyRefs[sj].mesh;
+                const MeshPart& mp = m->parts[skyRefs[sj].partIdx];
+                if (v.size() + mp.vCount > kBatchMaxVerts) break;
+                const bool usePal = skyRefs[sj].usePalette;
+                const unsigned slot = skyRefs[sj].palSlot;
+                const float palU = (float(slot % paletteWidth) + 0.5f) / float(paletteWidth);
+                const float palV = (float(slot / paletteWidth) + 0.5f) / float(paletteWidth);
+                remap.assign(mp.vCount, -1);
+                for (uint32_t ik = 0; ik + 2 < mp.idxCount; ik += 3) {
+                    const uint16_t i0 = m->i[mp.firstIdx + ik];
+                    const uint16_t i1 = m->i[mp.firstIdx + ik + 1];
+                    const uint16_t i2 = m->i[mp.firstIdx + ik + 2];
+                    const Vertex& v0 = m->v[i0];
+                    const Vertex& v1 = m->v[i1];
+                    const Vertex& v2 = m->v[i2];
+                    const float cx = (v0.px + v1.px + v2.px) * (1.0f / 3.0f);
+                    const float cz = (v0.pz + v1.pz + v2.pz) * (1.0f / 3.0f);
+                    const int tcx = int(floorf(cx / kTexCellSize));
+                    const int tcz = int(floorf(cz / kTexCellSize));
+                    if (abs(tcx - nearCellX) <= kNearCellRadius && abs(tcz - nearCellZ) <= kNearCellRadius)
+                        continue;
+                    const float dx1 = fabsf(v1.px - v0.px) + fabsf(v1.py - v0.py) + fabsf(v1.pz - v0.pz);
+                    const float dx2 = fabsf(v2.px - v0.px) + fabsf(v2.py - v0.py) + fabsf(v2.pz - v0.pz);
+                    if (dx1 < 1.1f && dx2 < 1.1f) continue;
+
+                    const uint16_t triOrig[3] = {i0, i1, i2};
+                    uint16_t triOut[3];
+                    for (int c = 0; c < 3; ++c) {
+                        uint32_t rel = uint32_t(triOrig[c]) - mp.vFirst;
+                        if (remap[rel] < 0) {
+                            remap[rel] = int32_t(v.size());
+                            Vertex sv = m->v[triOrig[c]];
+                            if (usePal) { sv.u = palU; sv.v = palV; }
+                            v.push_back(sv);
+                            lo = {fminf(lo.x, sv.px), fminf(lo.y, sv.py), fminf(lo.z, sv.pz)};
+                            hi = {fmaxf(hi.x, sv.px), fmaxf(hi.y, sv.py), fmaxf(hi.z, sv.pz)};
+                        }
+                        triOut[c] = uint16_t(remap[rel]);
+                    }
+                    idx.push_back(triOut[0]);
+                    idx.push_back(triOut[1]);
+                    idx.push_back(triOut[2]);
+                }
+            }
+            if (sj == si) { ++si; continue; }
+            if (!idx.empty()) {
+                emitCompactBatch(v, idx, lo, hi, kFarPlane, 1, tex, {1, 1, 1, 1},
+                                 kBatchAlways, 0, 0, cut, kPropMeshRange, true);
+            }
+            si = sj;
+        }
+    }
+
     void buildBatches(bool rebuildSolids) {
         releaseBatches();
         if (rebuildSolids) {
@@ -1069,10 +1307,25 @@ class LeonidaGame : public Game {
                 for (int x = windowX - kTileRadius; x <= windowX + kTileRadius; ++x)
                     ensureTerrainTileData(x, z);
             solids.clear();
-            for (const Inst& n : resident) addSolid(n.world);
+            for (const Inst& n : resident) {
+                if (hasMesh(n.nameHash)) addSolid(n.world);
+            }
         }
         emitTerrainBatches();
+        emitSkylineBatches();
         meshInstances = boxInstances = texturedInstances = 0;
+
+        // Spatial grid of 16 m cells already covered by real 3D architectural meshes (O(1) manifest check, zero disk I/O).
+        std::unordered_set<uint64_t> coveredCells;
+        coveredCells.reserve(resident.size() / 4);
+        for (const Inst& n : resident) {
+            if (n.radius >= 3.5f && hasMesh(n.nameHash)) {
+                const int cx = int(floorf(n.center.x / 16.0f)), cz = int(floorf(n.center.z / 16.0f));
+                for (int dz = -1; dz <= 1; ++dz)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        coveredCells.insert(solidKey(cx + dx, cz + dz));
+            }
+        }
 
         struct MeshPartItem {
             uint64_t cellKey;
@@ -1080,9 +1333,10 @@ class LeonidaGame : public Game {
             uint32_t id;
             uint16_t partIdx;
             bool cutout;
+            bool usePalette;
+            unsigned palSlot;
             const ArchMesh* am;
             IDirect3DTexture9* tex;
-            float cellCx, cellCz;
         };
         struct FarInstItem {
             unsigned paletteSlot;
@@ -1094,74 +1348,92 @@ class LeonidaGame : public Game {
         std::vector<MeshPartItem> meshItems;
         std::vector<FarInstItem> farItems;
         std::vector<std::pair<uint64_t, uint32_t>> boxOrder;
-        meshItems.reserve(resident.size() / 2);
-        farItems.reserve(resident.size());
-        boxOrder.reserve(resident.size());
+        meshItems.reserve(8192);
+        farItems.reserve(resident.size() / 4);
+        boxOrder.reserve(256);
 
         for (uint32_t id = 0; id < resident.size(); id++) {
             const Inst& n = resident[id];
-            const ArchMesh* am = meshFor(n.nameHash);
-            if (am && !am->parts.empty()) {
-                int tgx = int(floorf(n.center.x / kTexCellSize));
-                int tgz = int(floorf(n.center.z / kTexCellSize));
-                const bool inNearWindow = (abs(tgx - nearCellX) <= kNearCellRadius) &&
-                                          (abs(tgz - nearCellZ) <= kNearCellRadius);
-                uint64_t cellKey = (uint64_t(uint32_t(tgx + 0x8000)) << 32) | uint32_t(tgz + 0x8000);
-                float cellCx = (float(tgx) + 0.5f) * kTexCellSize;
-                float cellCz = (float(tgz) + 0.5f) * kTexCellSize;
-                const bool nearLarge = inNearWindow && n.radius >= 18.0f;
-                cellKey = (cellKey << 1) | uint64_t(nearLarge);
+            if (hasMesh(n.nameHash)) {
+                const int tgx = int(floorf(n.center.x / kTexCellSize));
+                const int tgz = int(floorf(n.center.z / kTexCellSize));
+                const int cellDist = std::max(abs(tgx - nearCellX), abs(tgz - nearCellZ));
+                const bool inNearWindow = (n.radius >= 20.0f) ? (cellDist <= kNearCellRadius)
+                                        : ((n.radius >= 2.2f) ? (cellDist <= 1) : (cellDist == 0));
 
-                bool anyTex = false;
-                unsigned slot = 0, majorIndices = 0;
-                for (size_t pi = 0; pi < am->parts.size(); pi++) {
-                    const MeshPart& mp = am->parts[pi];
-                    if (mp.idxCount > majorIndices) {
-                        auto color = proxySlots.find(mp.texHash);
-                        if (color != proxySlots.end()) {
-                            majorIndices = mp.idxCount;
-                            slot = color->second;
-                        }
-                    }
-                    IDirect3DTexture9* tex = (inNearWindow && mp.texHash) ? worldTexFor(mp.texHash) : nullptr;
-                    if (mp.texHash && (tex || (!inNearWindow && (!texManifestOk || texManifest.count(mp.texHash)))))
-                        anyTex = true;
-                    if (inNearWindow) {
-                        uint64_t texKey = tex ? mp.texHash : 0;
-                        bool cut = tex && cutoutTexSet.count(mp.texHash) > 0;
-                        meshItems.push_back({cellKey, texKey, id, uint16_t(pi), cut, am, tex, cellCx, cellCz});
-                    }
-                }
                 if (inNearWindow) {
-                    farItems.push_back({slot, cellKey, id, cellCx, cellCz, nearLarge ? 160.0f : kMeshLodDist});
+                    const ArchMesh* am = meshFor(n.nameHash);
+                    if (am && !am->parts.empty()) {
+                        // Group by 192 m blocks so frustum culling rejects ~75% of blocks while minimizing draw count!
+                        const int bx = int(floorf(n.center.x / 192.0f));
+                        const int bz = int(floorf(n.center.z / 192.0f));
+                        const uint64_t blockKey = (uint64_t(uint32_t(bx + 0x8000)) << 32) | uint32_t(bz + 0x8000);
+                        // GTA V Xbox 360 material-LOD threshold: major facades/signs stay full .dds; minor hardware merges onto proxyPalette!
+                        const uint32_t minTexIdx = (cellDist == 0) ? 180u : ((cellDist == 1) ? 540u : 1260u);
+                        bool anyTex = false;
+                        for (size_t pi = 0; pi < am->parts.size(); pi++) {
+                            const MeshPart& mp = am->parts[pi];
+                            const bool cut = mp.texHash && cutoutTexSet.count(mp.texHash) > 0;
+                            if (!cut && proxyPalette && mp.idxCount < minTexIdx && !(n.radius >= 14.0f && cellDist == 0 && mp.idxCount >= 90u)) {
+                                auto pit = proxySlots.find(mp.texHash);
+                                unsigned pslot = (pit != proxySlots.end()) ? pit->second : 0u;
+                                meshItems.push_back({blockKey, 1ULL, id, uint16_t(pi), false, true, pslot, am, proxyPalette});
+                                if (mp.texHash) anyTex = true;
+                            } else {
+                                IDirect3DTexture9* tex = mp.texHash ? worldTexFor(mp.texHash) : nullptr;
+                                if (tex) anyTex = true;
+                                uint64_t texKey = tex ? mp.texHash : 0ULL;
+                                meshItems.push_back({blockKey, texKey, id, uint16_t(pi), tex && cut, false, 0u, am, tex});
+                            }
+                        }
+                        meshInstances++;
+                        if (anyTex) texturedInstances++;
+                    }
                 } else {
-                    // Outside the 5x5 resident near window, no kBatchNearMesh exists; batch proxy boxes by 256 m quadrants.
-                    int qx = int(floorf(n.center.x / kOuterFarCellSize));
-                    int qz = int(floorf(n.center.z / kOuterFarCellSize));
-                    uint64_t outerKey = (1ULL << 62) |
-                                        (uint64_t(uint32_t(qx + 0x8000)) << 32) |
-                                        (uint64_t(uint32_t(qz + 0x8000)) << 2) |
-                                        uint64_t(n.lodDist > 110.0f ? 1u : 0u);
-                    float qCx = (float(qx) + 0.5f) * kOuterFarCellSize;
-                    float qCz = (float(qz) + 0.5f) * kOuterFarCellSize;
-                    farItems.push_back({slot, outerKey, id, qCx, qCz, 0.0f});
+                    // Outside the 5x5 near window: zero .e3p disk reads! Use pre-indexed major_tex.bin for exact palette color!
+                    uint64_t mth = 0;
+                    auto mit = archMajorTex.find(n.nameHash);
+                    if (mit != archMajorTex.end()) mth = mit->second;
+                    meshInstances++;
+                    if (mth) texturedInstances++;
+                    if (n.radius >= 5.5f) {
+                        unsigned slot = 0;
+                        if (mth) {
+                            auto color = proxySlots.find(mth);
+                            if (color != proxySlots.end()) slot = color->second;
+                        }
+                        const int qx = int(floorf(n.center.x / kOuterFarCellSize));
+                        const int qz = int(floorf(n.center.z / kOuterFarCellSize));
+                        const uint64_t outerKey = (1ULL << 62) |
+                                                  (uint64_t(uint32_t(qx + 0x8000)) << 32) |
+                                                  (uint64_t(uint32_t(qz + 0x8000)) << 2) |
+                                                  uint64_t(n.lodDist > 110.0f ? 1u : 0u);
+                        const float qCx = (float(qx) + 0.5f) * kOuterFarCellSize;
+                        const float qCz = (float(qz) + 0.5f) * kOuterFarCellSize;
+                        farItems.push_back({slot, outerKey, id, qCx, qCz, 0.0f});
+                    }
                 }
-                meshInstances++;
-                if (anyTex) texturedInstances++;
             } else {
-                const uint32_t gx = uint32_t(int(floorf(n.center.x / kBoxCellSize)) + 0x8000);
-                const uint32_t gz = uint32_t(int(floorf(n.center.z / kBoxCellSize)) + 0x8000);
-                const uint64_t cls = n.lodDist > kSmallLodDist ? 1 : 0;
-                boxOrder.push_back({(uint64_t(gx) << 33) | (uint64_t(gz) << 1) | cls, id});
-                boxInstances++;
+                const float gY = groundAt(n.center.x, n.center.z);
+                const int cx = int(floorf(n.center.x / 16.0f)), cz = int(floorf(n.center.z / 16.0f));
+                if (n.radius >= 3.5f && n.radius <= 20.0f && (n.baseY - gY) <= 3.0f &&
+                    !coveredCells.count(solidKey(cx, cz))) {
+                    const uint32_t gx = uint32_t(int(floorf(n.center.x / kBoxCellSize)) + 0x8000);
+                    const uint32_t gz = uint32_t(int(floorf(n.center.z / kBoxCellSize)) + 0x8000);
+                    const uint64_t cls = n.lodDist > kSmallLodDist ? 1 : 0;
+                    boxOrder.push_back({(uint64_t(gx) << 33) | (uint64_t(gz) << 1) | cls, id});
+                    boxInstances++;
+                    if (rebuildSolids) addSolid(n.world);
+                }
             }
         }
 
+        // Use crisp flat per-face normals on proxy massing (eliminates diagonal pillow shading).
         std::vector<Vertex> boxV, v;
         std::vector<uint16_t> boxI, idx;
-        buildUnitBox(boxV, boxI, false);
+        buildUnitBox(boxV, boxI, true);
 
-        // 1a. Near real-mesh parts within the resident window, grouped by (cell, structure size, cutout, texture):
+        // 1a. Near real-mesh parts within the resident window, merged by (128 m block, cutout, texture/palette):
         std::sort(meshItems.begin(), meshItems.end(), [](const MeshPartItem& a, const MeshPartItem& b) {
             if (a.cellKey != b.cellKey) return a.cellKey < b.cellKey;
             if (a.cutout != b.cutout) return a.cutout < b.cutout;
@@ -1176,7 +1448,6 @@ class LeonidaGame : public Game {
             const bool cutout = meshItems[i].cutout;
             const uint64_t texKey = meshItems[i].texKey;
             IDirect3DTexture9* tex = meshItems[i].tex;
-            const float cellCx = meshItems[i].cellCx, cellCz = meshItems[i].cellCz;
             v.clear();
             idx.clear();
             Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
@@ -1189,12 +1460,17 @@ class LeonidaGame : public Game {
                 const ArchMesh* am = meshItems[j].am;
                 const MeshPart& mp = am->parts[meshItems[j].partIdx];
                 if (v.size() + mp.vCount > kBatchMaxVerts) break;
+                const bool usePal = meshItems[j].usePalette;
+                const unsigned pslot = meshItems[j].palSlot;
+                const float palU = (float(pslot % paletteWidth) + 0.5f) / float(paletteWidth);
+                const float palV = (float(pslot / paletteWidth) + 0.5f) / float(paletteWidth);
                 const uint16_t base = uint16_t(v.size());
                 for (uint32_t vk = 0; vk < mp.vCount; vk++) {
                     const Vertex& c = am->v[mp.vFirst + vk];
                     Vec3 p = transformPoint({c.px, c.py, c.pz}, n.meshWorld);
                     Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.meshWorld));
-                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, c.u, c.v});
+                    if (cutout) p = p + nn * 0.003f; // prevent co-planar architectural decal z-fighting
+                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, usePal ? palU : c.u, usePal ? palV : c.v});
                     lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
                     hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
                 }
@@ -1207,12 +1483,10 @@ class LeonidaGame : public Game {
             if (j == i) { i++; continue; }
             Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
             if (!tex) {
-                float shade = 0.72f + 0.18f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
-                tint = {shade, shade * 0.97f, shade * 0.92f, 1.0f};
+                float shade = 0.76f + 0.14f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
+                tint = {shade, shade * 0.96f, shade * 0.90f, 1.0f};
             }
-            emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchNearMesh, cellCx, cellCz, cutout,
-                             (cellKey & 1) ? 160.0f : kMeshLodDist);
-            // This shared weathering layer uses continuous alpha on the wall and facade.
+            emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchAlways, 0, 0, cutout);
             if (texKey == 0x0e5350d3d7cbb68dULL && cutout) {
                 batches.back().blended = true;
                 batches.back().tint.w = 0.0f;
@@ -1220,7 +1494,7 @@ class LeonidaGame : public Game {
             i = j;
         }
 
-        // 1b. Shared far-LOD proxy-box batch (64 m cells inside near window; 256 m quadrants outside):
+        // 1b. Shared far-LOD palette massing batch:
         std::sort(farItems.begin(), farItems.end(), [](const FarInstItem& a, const FarInstItem& b) {
             return a.cellKey != b.cellKey ? a.cellKey < b.cellKey : a.id < b.id;
         });
@@ -1252,14 +1526,14 @@ class LeonidaGame : public Game {
                 reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
             }
             if (fj == fi) { fi++; continue; }
-            float shade = 0.70f + 0.20f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
+            float shade = 0.76f + 0.14f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(fj - fi), proxyPalette,
-                             proxyPalette ? Vec4{1, 1, 1, 1} : Vec4{shade, shade * 0.97f, shade * 0.92f, 1.0f},
+                             proxyPalette ? Vec4{1, 1, 1, 1} : Vec4{shade, shade * 0.96f, shade * 0.90f, 1.0f},
                              kBatchFarBox, cellCx, cellCz, false, mRange);
             fi = fj;
         }
 
-        // 2. Unmatched placements: untextured proxy boxes batched by (192 m cell, size class).
+        // 2. Grounded medium fallback architectural massing (warm Florida stucco tones).
         std::sort(boxOrder.begin(), boxOrder.end());
         i = 0;
         while (i < boxOrder.size()) {
@@ -1284,9 +1558,9 @@ class LeonidaGame : public Game {
                 reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
             }
             if (j == i) { i++; continue; }
-            float shade = 0.70f + 0.20f * float((uint32_t(key) * 2654435761u) >> 29) / 7.0f;
+            float shade = 0.78f + 0.12f * float((uint32_t(key) * 2654435761u) >> 29) / 7.0f;
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), nullptr,
-                             {shade, shade * 0.97f, shade * 0.92f, 1.0f}, kBatchAlways, 0, 0);
+                             {shade, shade * 0.95f, shade * 0.89f, 1.0f}, kBatchAlways, 0, 0);
             i = j;
         }
         buildGround();
@@ -1384,7 +1658,7 @@ class LeonidaGame : public Game {
         for (int gz = 0; gz < n; gz++)
             for (int gx = 0; gx < n; gx++) {
                 if (terrainHeights.count(solidKey(windowX-kTileRadius+gx/cellsPerTile,
-                                                windowZ-kTileRadius+gz/cellsPerTile))) continue;
+                                                  windowZ-kTileRadius+gz/cellsPerTile))) continue;
                 uint16_t a0 = uint16_t(gz * m + gx), b0 = uint16_t((gz + 1) * m + gx);
                 uint16_t c0 = uint16_t((gz + 1) * m + gx + 1), d0 = uint16_t(gz * m + gx + 1);
                 uint16_t q[6] = {a0, b0, c0, a0, c0, d0};
@@ -1425,6 +1699,60 @@ class LeonidaGame : public Game {
         }
     }
 
+    void loadCharRig(int idx, const char* prefix) {
+        CharRig& r = chars[idx];
+        char p[96];
+        snprintf(p, sizeof p, "models/characters/%s.e3m", prefix);
+        r.full = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_torso.e3m", prefix);
+        r.torso = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_larm.e3m", prefix);
+        r.larm = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_rarm.e3m", prefix);
+        r.rarm = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_lleg.e3m", prefix);
+        r.lleg = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_rleg.e3m", prefix);
+        r.rleg = loadModel(p);
+        snprintf(p, sizeof p, "models/characters/%s_pivots.txt", prefix);
+        std::vector<uint8_t> pb;
+        if (readFile(p, pb) && !pb.empty()) {
+            pb.push_back(0);
+            sscanf(reinterpret_cast<const char*>(pb.data()), "%f %f %f %f %f",
+                   &r.shX, &r.shY, &r.hipX, &r.hipY, &r.height);
+        }
+    }
+
+    void toggleVehicle() {
+        if (activeVehicle >= 0) {
+            const ParkedVehicle& v = vehicles[size_t(activeVehicle)];
+            // Step out beside the driver door
+            Vec3 side{-cosf(v.yaw), 0.0f, sinf(v.yaw)};
+            pos = v.pos + side * 2.1f;
+            pos.y = groundAt(pos.x, pos.z) + kPlayerHalfH;
+            yaw = v.yaw;
+            activeVehicle = -1;
+            play(jumpSound, 0.55f, 0.85f);
+            return;
+        }
+        int best = -1;
+        float bestD2 = 7.5f * 7.5f;
+        for (size_t i = 0; i < vehicles.size(); ++i) {
+            float dx = vehicles[i].pos.x - pos.x, dz = vehicles[i].pos.z - pos.z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < bestD2 && vehicles[i].model) {
+                bestD2 = d2;
+                best = int(i);
+            }
+        }
+        if (best >= 0) {
+            activeVehicle = best;
+            play(jumpSound, 0.7f, 1.25f);
+            rumble(0, 0.3f, 0.15f);
+            rumbleLeft = 0.12f;
+        }
+    }
+
 public:
     void configure(Config& c) override { c.title = "Leonida_X360"; }
 
@@ -1439,6 +1767,13 @@ public:
         addQuad(v, i, {0, 0, h}, {-h, 0, 0}, {0, h, 0}, {0, 0, 1}, 1);
         addQuad(v, i, {0, 0, -h}, {h, 0, 0}, {0, h, 0}, {0, 0, -1}, 1);
         cube.create(v, i);
+
+        {
+            std::vector<Vertex> sv;
+            std::vector<uint16_t> si;
+            addQuad(sv, si, {0.0f, 0.038f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.5f}, {0.0f, 1.0f, 0.0f}, 1.0f);
+            shadowQuad.create(sv, si);
+        }
 
         for (unsigned lod = 0; lod < kLodCount; lod++) {
             std::vector<Vertex> bv;
@@ -1470,9 +1805,31 @@ public:
         batchCutoutPs = pixelShader("batch_cutout");
         if (!decl || !batchDecl || !vs || !ps || !batchVs || !batchPs || !batchCutoutPs) return false;
 
+        loadCharRig(0, "lucia");
+        loadCharRig(1, "jason");
         const char* playerName = getenv("E360_PLAYER");
-        playerModel = loadModel(playerName && strcmp(playerName, "jason") == 0
-                                ? "models/characters/jason.e3m" : "models/characters/lucia.e3m");
+        activeChar = (playerName && strcmp(playerName, "jason") == 0) ? 1 : 0;
+
+        // Original Leonida Scaleform fonts (data.rpf[6][2]) + uncompressed UI sprites (ttdb_ui.ttpf)
+        fontArtDeco = loadFont("fonts/art_deco.e3f");
+        fontRobin = loadFont("fonts/robin_bold.e3f");
+        fontPricedown = loadFont("fonts/pricedown.e3f");
+
+        uiPortrait[0] = loadTexture("textures/ui/ui_lucia.dds");
+        uiPortrait[1] = loadTexture("textures/ui/ui_jason.dds");
+        uiFlamingo = loadTexture("textures/ui/ui_flamingo.dds");
+        uiWeapon = loadTexture("textures/ui/ui_weapon.dds");
+        uiDrive = loadTexture("textures/ui/ui_drive.dds");
+        uiPlate = loadTexture("textures/ui/ui_plate.dds");
+        blobShadow = loadTexture("textures/ui/blob_shadow.dds");
+
+        // Full-HD #ft Leonida vehicles + 4 real 3D rims/tyres across the district
+        Model* mComet = loadModel("models/vehicles/comet.e3m");
+        Model* mBanshee = loadModel("models/vehicles/banshee.e3m");
+        Model* mPolice = loadModel("models/vehicles/police.e3m");
+        vehicles.push_back({"ZORRUSSO", mComet, {-1074.5f, 3.0f, -44.2f}, 0.12f, 0.0f, 0.0f, rgba(255, 70, 95)});
+        vehicles.push_back({"COQUETTE", mBanshee, {-1399.5f, 4.0f, -389.5f}, 2.35f, 0.0f, 0.0f, rgba(65, 175, 255)});
+        vehicles.push_back({"VCPD STANIER", mPolice, {-1062.5f, 3.0f, 198.5f}, -0.45f, 0.0f, 0.0f, rgba(235, 240, 255)});
 
         uint32_t one[16];
         for (uint32_t& t : one) t = 0xFFFFFFFFu;
@@ -1488,8 +1845,10 @@ public:
 
         if (const char* sp = getenv("E360_SPAWN")) {
             float sx = pos.x, sz = pos.z, syaw = camYaw, spitch = camPitch;
-            if (sscanf(sp, "%f,%f,%f,%f", &sx, &sz, &syaw, &spitch) >= 3)
+            if (sscanf(sp, "%f,%f,%f,%f", &sx, &sz, &syaw, &spitch) >= 3) {
                 pos.x = sx, pos.z = sz, camYaw = syaw, camPitch = spitch;
+                yaw = syaw;
+            }
         }
         if (const char* wk = getenv("E360_WALK")) {
             float wx = 0.0f, wz = 0.0f, wspd = 60.0f;
@@ -1498,13 +1857,22 @@ public:
                 if (length(wd) > 1e-4f) {
                     autoWalkVel = normalize(wd) * wspd;
                     hasAutoWalk = true;
+                    animPhase = 0.9f;
                 }
             }
+        }
+        if (const char* dr = getenv("E360_DRIVE")) {
+            if (dr[0] == '1') autoDriveReq = true;
         }
         tileX = int(floorf(pos.x / kTileSize));
         tileZ = int(floorf(pos.z / kTileSize));
         rebuildWindow(tileX, tileZ);
         pos.y = groundAt(pos.x, pos.z) + kPlayerHalfH;
+        groundParkedVehicles();
+        if (autoDriveReq && !vehicles.empty() && vehicles[0].model) {
+            vehicles[0].pos = {pos.x, groundAt(pos.x, pos.z), pos.z};
+            activeVehicle = 0;
+        }
         log("leonida ready: tiles=%d (missing %d), resident=%u, meshes=%u, textures=%u",
             tilesLoaded, tilesMissing, unsigned(resident.size()), meshesLoaded, texturesLoaded);
         return true;
@@ -1514,29 +1882,78 @@ public:
         const Pad& p = pad(0);
         if (p.hit(Back)) quit();
         if (p.hit(X)) hudMode = (hudMode + 1) % 3;
+        if (p.hit(LB) && activeVehicle < 0) activeChar = 1 - activeChar;
+        if (p.hit(Y)) toggleVehicle();
+
         camYaw += p.rx * 2.5f * dt;
         camPitch = clampf(camPitch - p.ry * 1.5f * dt, 0.1f, 1.3f);
-        Vec3 fwd{-sinf(camYaw), 0, -cosf(camYaw)}, right{fwd.z * -1, 0, fwd.x};
-        Vec3 move = fwd * p.ly + right * p.lx;
-        float speed = p.held(RB) ? 90.0f : 18.0f;
-        if (hasAutoWalk && length(move) <= 0.05f) {
-            pos += autoWalkVel * dt;
-            yaw = atan2f(autoWalkVel.x, autoWalkVel.z);
+        idleTime += dt;
+
+        if (activeVehicle >= 0) {
+            ParkedVehicle& v = vehicles[size_t(activeVehicle)];
+            float throttle = p.rt - p.lt;
+            if (fabsf(throttle) < 0.05f && fabsf(p.ly) > 0.05f) throttle = p.ly;
+            float steerIn = p.lx;
+            if (hasAutoWalk && fabsf(throttle) < 0.05f) {
+                v.yaw = atan2f(-autoWalkVel.x, -autoWalkVel.z);
+                v.speed = length(autoWalkVel);
+                camYaw = lerpf(camYaw, v.yaw, clampf(dt * 4.0f, 0.0f, 1.0f));
+            } else {
+                const float accel = (throttle >= 0.0f) ? 24.0f : 32.0f;
+                v.speed += throttle * accel * dt;
+                const float drag = p.held(RB) ? 4.5f : 1.15f;
+                v.speed -= v.speed * fminf(1.0f, drag * dt);
+                v.speed = clampf(v.speed, -14.0f, 38.0f);
+                if (fabsf(v.speed) > 0.35f) {
+                    const float turnSign = (v.speed >= 0.0f) ? 1.0f : -1.0f;
+                    const float speedFactor = clampf(fabsf(v.speed) / 9.0f, 0.25f, 1.0f);
+                    v.yaw += steerIn * 1.95f * speedFactor * turnSign * dt;
+                    if (fabsf(p.rx) < 0.05f)
+                        camYaw = lerpf(camYaw, v.yaw, clampf(dt * 2.4f, 0.0f, 1.0f));
+                }
+            }
+            v.steer = lerpf(v.steer, steerIn, clampf(dt * 8.0f, 0.0f, 1.0f));
+            Vec3 vFwd{-sinf(v.yaw), 0.0f, -cosf(v.yaw)};
+            Vec3 nextP = v.pos + vFwd * (v.speed * dt);
+            nextP.y = v.pos.y + 0.8f;
+            float gFloor = collideRadius(nextP, 1.15f, 0.8f);
+            v.pos = {nextP.x, gFloor, nextP.z};
+            pos = {v.pos.x, v.pos.y + kPlayerHalfH, v.pos.z};
+            yaw = v.yaw;
+            moveSpeed = fabsf(v.speed);
+            isGrounded = true;
         } else {
-            pos += move * (speed * dt);
-            if (length(move) > 0.1f) yaw = atan2f(move.x, move.z);
+            Vec3 prevPos = pos;
+            Vec3 fwd{-sinf(camYaw), 0, -cosf(camYaw)}, right{-fwd.z, 0, fwd.x};
+            Vec3 move = fwd * p.ly + right * p.lx;
+            float speed = p.held(RB) ? 90.0f : 18.0f;
+            if (hasAutoWalk && length(move) <= 0.05f) {
+                pos += autoWalkVel * dt;
+                yaw = atan2f(-autoWalkVel.x, -autoWalkVel.z);
+            } else {
+                pos += move * (speed * dt);
+                if (length(move) > 0.1f) yaw = atan2f(-move.x, -move.z);
+            }
+            const float floorY = collideRadius(pos, kPlayerRadius, kPlayerHalfH) + kPlayerHalfH;
+            isGrounded = pos.y <= floorY + 0.05f;
+            if (isGrounded && p.hit(A)) {
+                vel.y = 7.0f;
+                isGrounded = false;
+                play(jumpSound, 0.8f, 1.0f);
+                rumble(0, 0.4f, 0.2f);
+                rumbleLeft = 0.15f;
+            }
+            vel.y -= 18.0f * dt;
+            pos.y += vel.y * dt;
+            if (pos.y < floorY) pos.y = floorY, vel.y = 0, isGrounded = true;
+
+            if (dt > 1e-4f) {
+                float dx = pos.x - prevPos.x, dz = pos.z - prevPos.z;
+                moveSpeed = sqrtf(dx * dx + dz * dz) / dt;
+            }
+            if (moveSpeed > 0.25f) animPhase += fminf(moveSpeed, 16.0f) * dt * 0.72f;
         }
-        const float floorY = collide(pos) + kPlayerHalfH;
-        bool grounded = pos.y <= floorY + 0.05f;
-        if (grounded && p.hit(A)) {
-            vel.y = 7.0f;
-            play(jumpSound, 0.8f, 1.0f);
-            rumble(0, 0.4f, 0.2f);
-            rumbleLeft = 0.15f;
-        }
-        vel.y -= 18.0f * dt;
-        pos.y += vel.y * dt;
-        if (pos.y < floorY) pos.y = floorY, vel.y = 0;
+
         if (rumbleLeft > 0 && (rumbleLeft -= dt) <= 0) rumble(0, 0, 0);
 
         const float gridOrigin = -float(kTileBias) * kTileSize;
@@ -1545,7 +1962,7 @@ public:
         if (tileX != windowX || tileZ != windowZ) {
             rebuildWindow(tileX, tileZ);
         } else {
-            const float scOrigin = -float(2 * kTileBias) * kTexCellSize;  // origin bias must match the +2*kTileBias previous/subtraction below (same world extent as the tile grid)
+            const float scOrigin = -float(2 * kTileBias) * kTexCellSize;
             int scx = stableWorldTile(pos.x, scOrigin, kTexCellSize, 4 * kTileBias, nearCellX + 2 * kTileBias) - 2 * kTileBias;
             int scz = stableWorldTile(pos.z, scOrigin, kTexCellSize, 4 * kTileBias, nearCellZ + 2 * kTileBias) - 2 * kTileBias;
             if (scx != nearCellX || scz != nearCellZ) rebuildNearCells(scx, scz);
@@ -1569,47 +1986,191 @@ public:
         d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m.vertices, 0, m.triangles);
     }
 
+    void drawSkyGradient() {
+        const float W = float(width()), H = float(height());
+        begin2D();
+        // 12-band smooth Leonida tropical sky zenith -> coastal Vice horizon gradient
+        const int kBands = 12;
+        const float horizonH = H * 0.66f;
+        for (int b = 0; b < kBands; ++b) {
+            float t = float(b) / float(kBands - 1);
+            float tCurve = powf(t, 1.25f);
+            unsigned r = unsigned(lerpf(50.0f, 190.0f, tCurve));
+            unsigned g = unsigned(lerpf(110.0f, 216.0f, tCurve));
+            unsigned bl = unsigned(lerpf(202.0f, 236.0f, tCurve));
+            float y0 = (horizonH * float(b)) / float(kBands);
+            float bh = (horizonH / float(kBands)) + 1.5f;
+            drawRect(0.0f, y0, W, bh, rgba(r, g, bl, 255));
+        }
+        drawRect(0.0f, horizonH, W, H - horizonH, rgba(186, 212, 232, 255));
+        end2D();
+    }
+
+    void drawContactShadow(Vec3 groundPos, float yawAng, float sx, float sz, float alpha, const Mat4& viewProj) {
+        if (!blobShadow || alpha <= 0.01f) return;
+        IDirect3DDevice9* d = device();
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        Mat4 shWorld = scaling({sx, 1.0f, sz}) * rotationY(yawAng) * translation(groundPos);
+        drawMesh(shadowQuad, shWorld, viewProj, blobShadow, {0.0f, 0.0f, 0.0f, alpha});
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+    }
+
+    void drawGlossModel(const Model* m, const Mat4& world, const Mat4& viewProj,
+                        Vec3 sunDir, Vec3 eye, float clearcoat, float specBoost) {
+        if (!m || !m->vertices || !m->indices || m->parts.empty()) return;
+        IDirect3DDevice9* d = device();
+        d->SetVertexDeclaration(modelVertexDeclaration());
+        d->SetVertexShader(vs);
+        d->SetPixelShader(ps);
+        d->SetRenderState(D3DRS_ZENABLE, TRUE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+
+        Mat4 wvp = world * viewProj;
+        setVertexConstants(0, wvp.m, 4);
+        setVertexConstants(4, world.m, 4);
+
+        Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, specBoost};
+        Vec4 lCol{1.04f, 0.96f, 0.86f, 1.0f};
+        Vec4 lAmb{0.45f, 0.51f, 0.60f, clearcoat};
+        Vec4 ePos{eye.x, eye.y, eye.z, 0.0f};
+        setPixelConstants(0, &lDir.x, 1);
+        setPixelConstants(1, &lCol.x, 1);
+        setPixelConstants(2, &lAmb.x, 1);
+        setPixelConstants(4, &ePos.x, 1);
+
+        d->SetStreamSource(0, m->vertices, 0, sizeof(ModelVertex));
+        d->SetIndices(m->indices);
+        for (size_t pi = 0; pi < m->parts.size(); ++pi) {
+            const ModelPart& pt = m->parts[pi];
+            if (pt.indexCount < 3) continue;
+            Vec4 tint{pt.color.x, pt.color.y, pt.color.z, 1.0f};
+            setPixelConstants(3, &tint.x, 1);
+            d->SetTexture(0, pt.texture ? pt.texture : white);
+            d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m->vertexCount, pt.firstIndex, pt.indexCount / 3);
+        }
+    }
+
+    void drawCharacter(const CharRig& rig, Vec3 footOrigin, float charYaw,
+                       Vec3 sunDir, Vec3 eye, const Mat4& viewProj) {
+        const float gFloor = groundAt(footOrigin.x, footOrigin.z);
+        const float hAbove = fmaxf(0.0f, footOrigin.y - gFloor);
+        const float shAlpha = clampf(0.58f * expf(-hAbove * 0.85f), 0.0f, 0.58f);
+        drawContactShadow({footOrigin.x, gFloor, footOrigin.z}, charYaw, 0.96f, 0.96f, shAlpha, viewProj);
+
+        if (rig.articulated()) {
+            float llegP = 0.04f, rlegP = -0.04f, larmP = -0.04f, rarmP = 0.04f;
+            float bobY = 0.005f * sinf(idleTime * 2.4f);
+            float torsoLean = 0.0f;
+            if (!isGrounded) {
+                llegP = 0.48f;
+                rlegP = -0.26f;
+                larmP = -0.45f;
+                rarmP = -0.45f;
+                bobY = 0.0f;
+            } else if (moveSpeed > 0.25f) {
+                const float amp = clampf(moveSpeed / 13.0f, 0.26f, 0.68f);
+                const float s = sinf(animPhase);
+                llegP = s * amp;
+                rlegP = -s * amp;
+                larmP = -s * amp * 0.80f;
+                rarmP = s * amp * 0.80f;
+                bobY = fabsf(cosf(animPhase)) * 0.035f * amp;
+                torsoLean = -0.07f * amp;
+            }
+            const Mat4 charRoot = rotationY(charYaw) * translation({footOrigin.x, footOrigin.y + bobY, footOrigin.z});
+            drawGlossModel(rig.torso, rotationX(torsoLean) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
+            drawGlossModel(rig.larm, rotationX(larmP) * translation({-rig.shX, rig.shY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
+            drawGlossModel(rig.rarm, rotationX(rarmP) * translation({rig.shX, rig.shY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
+            drawGlossModel(rig.lleg, rotationX(llegP) * translation({-rig.hipX, rig.hipY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
+            drawGlossModel(rig.rleg, rotationX(rlegP) * translation({rig.hipX, rig.hipY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
+        } else if (rig.full) {
+            Vec3 origin = footOrigin;
+            origin.y -= rig.full->boundsMin.y;
+            drawGlossModel(rig.full, rotationY(charYaw) * translation(origin), viewProj, sunDir, eye, 0.06f, 0.15f);
+        } else {
+            drawMesh(cube, rotationY(charYaw) * translation({footOrigin.x, footOrigin.y + 1.0f, footOrigin.z}),
+                     viewProj, white, {1.0f, 0.55f, 0.15f, 1});
+        }
+    }
+
+    void drawVehicles(Vec3 sunDir, Vec3 eye, const Mat4& viewProj) {
+        for (size_t i = 0; i < vehicles.size(); ++i) {
+            const ParkedVehicle& v = vehicles[i];
+            if (!v.model) continue;
+            if (length(v.pos - eye) > 340.0f) continue;
+            Vec3 fwd{-sinf(v.yaw), 0.0f, -cosf(v.yaw)};
+            float hFront = groundAt(v.pos.x + fwd.x * 1.6f, v.pos.z + fwd.z * 1.6f);
+            float hRear = groundAt(v.pos.x - fwd.x * 1.6f, v.pos.z - fwd.z * 1.6f);
+            float slopePitch = atan2f(hFront - hRear, 3.2f);
+            float roll = clampf(-v.steer * (v.speed / 28.0f) * 0.08f, -0.09f, 0.09f);
+            drawContactShadow(v.pos, v.yaw, 2.38f, 5.10f, 0.74f, viewProj);
+            Mat4 vWorld = rotationZ(roll) * rotationX(slopePitch) * rotationY(v.yaw) * translation(v.pos);
+            drawGlossModel(v.model, vWorld, viewProj, sunDir, eye, 0.50f, 0.72f);
+        }
+    }
+
     void render() override {
         IDirect3DDevice9* d = device();
-        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_ARGB(255, 120, 170, 225), 1.0f, 0);
+        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_ARGB(255, 130, 180, 228), 1.0f, 0);
+        drawSkyGradient();
+
+        // Restore 3D depth, backface culling, and 8x anisotropic texture filtering after sky 2D pass.
+        d->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
         d->SetRenderState(D3DRS_ZENABLE, TRUE);
         d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
         d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
 
-        Vec3 desiredEye = pos + Vec3{sinf(camYaw) * cosf(camPitch), sinf(camPitch), cosf(camYaw) * cosf(camPitch)} * 11.0f;
-        Vec3 eye = clipCamera(pos, desiredEye);
-        Mat4 view = lookAtLH(eye, pos, {0, 1, 0});
+        const float camDist = (activeVehicle >= 0) ? 6.8f : 5.2f;
+        Vec3 camTarget{pos.x, (pos.y - kPlayerHalfH) + ((activeVehicle >= 0) ? 1.05f : 1.38f), pos.z};
+        Vec3 desiredEye = camTarget + Vec3{sinf(camYaw) * cosf(camPitch), sinf(camPitch), cosf(camYaw) * cosf(camPitch)} * camDist;
+        Vec3 eye = clipCamera(camTarget, desiredEye);
+        Mat4 view = lookAtLH(eye, camTarget, {0, 1, 0});
         Mat4 proj = perspectiveLH(60 * kPi / 180, float(width()) / float(height()), 0.2f, kFarPlane);
         Mat4 viewProj = view * proj;
 
-        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC);
         d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
         d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 8);
         d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
         d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 
-        Vec4 light{0.45f, 0.8f, 0.4f, 0}, lightCol{0.9f, 0.85f, 0.75f, 1}, ambient{0.35f, 0.4f, 0.5f, 1};
-        Vec3 l = normalize({light.x, light.y, light.z});
-        light = {l.x, l.y, l.z, 0};
+        // Leonida warm coastal sun + hemisphere sky/ground bounce + exponential horizon haze
+        Vec3 sunDir = normalize({0.42f, 0.78f, 0.46f});
+        Vec4 light{sunDir.x, sunDir.y, sunDir.z, 0.16f};
+        Vec4 lightCol{1.04f, 0.96f, 0.85f, 1.0f};
+        Vec4 ambient{0.44f, 0.50f, 0.60f, 1.0f};
+        Vec4 eyeFog{eye.x, eye.y, eye.z, 0.00145f};
+        Vec4 fogHorizon{0.745f, 0.847f, 0.925f, 115.0f};
         setPixelConstants(0, &light.x, 1);
         setPixelConstants(1, &lightCol.x, 1);
         setPixelConstants(2, &ambient.x, 1);
+        setPixelConstants(4, &eyeFog.x, 1);
+        setPixelConstants(5, &fogHorizon.x, 1);
+
+        setLight({sunDir, {1.02f, 0.95f, 0.85f}, {0.46f, 0.50f, 0.58f}});
 
         drawDistrict(eye, viewProj);
-        if (playerModel) {
-            Vec3 origin = pos;
-            origin.y -= kPlayerHalfH + playerModel->boundsMin.y;
-            drawModel(playerModel, rotationY(yaw) * translation(origin), viewProj);
-        } else {
-            drawMesh(cube, rotationY(yaw) * translation(pos), viewProj, white, {1.0f, 0.55f, 0.15f, 1});
+        drawVehicles(sunDir, eye, viewProj);
+        if (activeVehicle < 0) {
+            Vec3 footOrigin{pos.x, pos.y - kPlayerHalfH, pos.z};
+            drawCharacter(chars[activeChar], footOrigin, yaw, sunDir, eye, viewProj);
         }
         drawHud();
     }
 
     void drawDistrict(Vec3 eye, const Mat4& viewProj) {
         statCandidates = statDraws = statTexDraws = statCulledDist = statInstances = statTriangles = statBudgetSkipped = 0;
-        statFarLod = 0;
+        statFarLod = statSkyDraws = 0;
         if (batches.empty()) return;
 
         float planes[6][4];
@@ -1621,7 +2182,6 @@ public:
         drawOrder.clear();
         for (uint32_t id : visible) {
             const CellBatch& b = batches[id];
-            // The tree returns entire leaves. Test the actual batch bounds before submitting.
             bool outside = false;
             for (const auto& plane : planes) {
                 float side = plane[0] * b.center.x + plane[1] * b.center.y +
@@ -1640,8 +2200,6 @@ public:
                 if (b.lodMode == kBatchNearMesh && farCell) continue;
                 if (b.lodMode == kBatchFarBox && !farCell) continue;
             }
-            // Draw opaque geometry front-to-back first for early-Z, then alpha-cutout batches;
-            // lightly prioritize multi-instance / architectural batches so tiny props never starve landmarks.
             float sortKey = dist + (b.cutout ? 10000.0f : 0.0f) - fminf(float(b.triangles) * 0.01f, 35.0f);
             if (b.blended) sortKey = 30000.0f - dist;
             drawOrder.push_back({sortKey, id});
@@ -1686,8 +2244,8 @@ public:
             d->SetIndices(b.ib);
             d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, b.vertices, 0, b.triangles);
             statDraws++;
-            if (b.tex != white && (b.lodMode == kBatchNearMesh || (b.lodMode == kBatchAlways && b.instances == 0)))
-                statTexDraws++;
+            if (b.isSkyline) statSkyDraws++;
+            if (b.tex != white && b.tex != proxyPalette) statTexDraws++;
             if (b.lodMode == kBatchFarBox) statFarLod++;
             statInstances += b.instances;
             statTriangles += b.triangles;
@@ -1697,12 +2255,184 @@ public:
             d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         }
         if (boundCutout) d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
-        if (frameIndex() % 60 == 0 || (hasAutoWalk && frameIndex() % 30 == 0))
-            log("leonida: frame %u tile %d,%d pos %.1f,%.2f,%.1f resident %u batches %u cull %u distcull %u draws %u (tex %u) "
+        if (frameIndex() <= 5 || frameIndex() % 15 == 0)
+            log("leonida: frame %u tile %d,%d pos %.1f,%.2f,%.1f resident %u batches %u cull %u distcull %u draws %u (tex %u sky %u) "
                 "instances %u tris %u farlod %u budgetskip %u geom %u KiB",
                 unsigned(frameIndex()), tileX, tileZ, pos.x, pos.y, pos.z, unsigned(resident.size()), unsigned(batches.size()),
-                statCandidates, statCulledDist, statDraws, statTexDraws, statInstances, statTriangles,
+                statCandidates, statCulledDist, statDraws, statTexDraws, statSkyDraws, statInstances, statTriangles,
                 statFarLod, statBudgetSkipped, unsigned(batchBytes / 1024));
+    }
+
+    void drawStyledText(const Font* f, float x, float y, const char* text, uint32_t col, float sc = 1.0f) {
+        const Font* useF = f ? f : defaultFont();
+        drawText(useF, x + 1.5f, y + 1.5f, text, rgba(0, 0, 0, 215), sc);
+        drawText(useF, x, y, text, col, sc);
+    }
+
+    void drawRightStyledText(const Font* f, float rightX, float y, const char* text, uint32_t col, float sc = 1.0f) {
+        const Font* useF = f ? f : defaultFont();
+        Vec2 sz = measureText(useF, text, sc);
+        drawStyledText(useF, rightX - sz.x, y, text, col, sc);
+    }
+
+    const char* currentZoneName() const {
+        if (pos.z > 90.0f) return "CATALINA BLVD";
+        if (pos.x < -1260.0f) return "VICE PORT DISTRICT";
+        if (pos.z < -68.0f) return "OCEAN PROMENADE";
+        return "WASHINGTON BEACH";
+    }
+
+    void drawRadarMinimap() {
+        const float rx = 28.0f, ry = float(height()) - 178.0f;
+        const float rw = 212.0f, rh = 138.0f;
+        const float cx = rx + rw * 0.5f, cy = ry + rh * 0.58f;
+        const float mapScale = 0.64f;
+
+        // Sleek Rockstar dark translucent radar frame + warm urban terrain tint
+        drawRect(rx - 3.0f, ry - 3.0f, rw + 6.0f, rh + 19.0f, rgba(8, 10, 14, 215));
+        drawRect(rx, ry, rw, rh, rgba(34, 42, 48, 228));
+
+        const float cs = cosf(camYaw), sn = sinf(camYaw);
+        auto toRadar = [&](float wx, float wz, float& sx, float& sy) -> bool {
+            const float dx = wx - pos.x, dz = wz - pos.z;
+            const float rxLocal = (-dx * cs + dz * sn) * mapScale;
+            const float ryLocal = (dx * sn + dz * cs) * mapScale;
+            sx = cx + rxLocal;
+            sy = cy + ryLocal;
+            return (sx >= rx + 4.0f && sx <= rx + rw - 4.0f && sy >= ry + 4.0f && sy <= ry + rh - 4.0f);
+        };
+
+        // Plot realistic 9 m wide road corridors & intersections inside the radar
+        const int gx0 = int(floorf((pos.x - 140.0f) / 64.0f)), gx1 = int(floorf((pos.x + 140.0f) / 64.0f));
+        const int gz0 = int(floorf((pos.z - 140.0f) / 64.0f)), gz1 = int(floorf((pos.z + 140.0f) / 64.0f));
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            float wx = float(gx) * 64.0f;
+            float x0, y0, x1, y1;
+            toRadar(wx, pos.z - 105.0f, x0, y0);
+            toRadar(wx, pos.z + 105.0f, x1, y1);
+            x0 = clampf(x0, rx + 3.0f, rx + rw - 3.0f); y0 = clampf(y0, ry + 3.0f, ry + rh - 3.0f);
+            x1 = clampf(x1, rx + 3.0f, rx + rw - 3.0f); y1 = clampf(y1, ry + 3.0f, ry + rh - 3.0f);
+            drawLine(x0, y0, x1, y1, 6.0f, rgba(78, 86, 96, 220));
+        }
+        for (int gz = gz0; gz <= gz1; ++gz) {
+            float wz = float(gz) * 64.0f;
+            float x0, y0, x1, y1;
+            toRadar(pos.x - 105.0f, wz, x0, y0);
+            toRadar(pos.x + 105.0f, wz, x1, y1);
+            x0 = clampf(x0, rx + 3.0f, rx + rw - 3.0f); y0 = clampf(y0, ry + 3.0f, ry + rh - 3.0f);
+            x1 = clampf(x1, rx + 3.0f, rx + rw - 3.0f); y1 = clampf(y1, ry + 3.0f, ry + rh - 3.0f);
+            drawLine(x0, y0, x1, y1, 6.0f, rgba(78, 86, 96, 220));
+        }
+
+        // Plot nearby architectural building footprints
+        unsigned plotted = 0;
+        for (size_t i = 0; i < resident.size() && plotted < 140; ++i) {
+            const Inst& n = resident[i];
+            if (n.radius < 6.5f || n.radius > 85.0f) continue;
+            if (fabsf(n.center.x - pos.x) > 135.0f || fabsf(n.center.z - pos.z) > 135.0f) continue;
+            float sx, sy;
+            if (!toRadar(n.center.x, n.center.z, sx, sy)) continue;
+            float bw = clampf(n.radius * mapScale * 0.72f, 4.0f, 22.0f);
+            float xL = fmaxf(rx + 2.0f, sx - bw * 0.5f);
+            float yT = fmaxf(ry + 2.0f, sy - bw * 0.5f);
+            float xR = fminf(rx + rw - 2.0f, sx + bw * 0.5f);
+            float yB = fminf(ry + rh - 2.0f, sy + bw * 0.5f);
+            if (xR > xL && yB > yT) {
+                drawRect(xL, yT, xR - xL, yB - yT, rgba(114, 124, 136, 225));
+                plotted++;
+            }
+        }
+
+        // Plot parked vehicle blips
+        for (size_t vi = 0; vi < vehicles.size(); ++vi) {
+            if (int(vi) == activeVehicle || !vehicles[vi].model) continue;
+            float vx, vy;
+            if (toRadar(vehicles[vi].pos.x, vehicles[vi].pos.z, vx, vy)) {
+                drawRect(vx - 4.0f, vy - 4.0f, 8.0f, 8.0f, Black);
+                drawRect(vx - 3.0f, vy - 3.0f, 6.0f, 6.0f, vehicles[vi].blipColor);
+            }
+        }
+
+        // Crisp white/gold player heading chevron
+        const float relYaw = yaw - camYaw;
+        const float dirX = sinf(-relYaw), dirY = -cosf(-relYaw);
+        const float tipX = cx + dirX * 8.5f, tipY = cy + dirY * 8.5f;
+        const float lX = cx - dirX * 5.0f - dirY * 5.5f, lY = cy - dirY * 5.0f + dirX * 5.5f;
+        const float rX = cx - dirX * 5.0f + dirY * 5.5f, rY = cy - dirY * 5.0f - dirX * 5.5f;
+        drawLine(lX, lY, tipX, tipY, 2.5f, White);
+        drawLine(rX, rY, tipX, tipY, 2.5f, White);
+        drawLine(lX, lY, rX, rY, 2.0f, rgba(255, 222, 96));
+
+        // Radar border + North ('N') compass badge using extracted Robin Pro Bold
+        drawRectOutline(rx, ry, rw, rh, 1.5f, rgba(215, 224, 234, 185));
+        float nx = cx + sinf(camYaw) * (rw * 0.44f);
+        float ny = cy - cosf(camYaw) * (rh * 0.44f);
+        nx = clampf(nx, rx + 9.0f, rx + rw - 9.0f);
+        ny = clampf(ny, ry + 9.0f, ry + rh - 9.0f);
+        drawRect(nx - 8.0f, ny - 8.0f, 16.0f, 16.0f, rgba(10, 12, 16, 235));
+        drawStyledText(fontRobin, nx - 5.0f, ny - 9.0f, "N", White, 0.78f);
+
+        // Authentic GTA V Xbox 360 3-segment Health (green) / Armor (blue) / Special (Vice pink/gold) strip
+        const float barY = ry + rh + 4.0f, barH = 9.0f;
+        drawRect(rx, barY, 104.0f, barH, rgba(28, 58, 34, 220));
+        drawRect(rx, barY, 98.0f, barH, rgba(88, 206, 102, 255));
+        drawRect(rx + 107.0f, barY, 51.0f, barH, rgba(26, 52, 78, 220));
+        drawRect(rx + 107.0f, barY, 44.0f, barH, rgba(76, 172, 242, 255));
+        const uint32_t specCol = (activeChar == 0) ? rgba(246, 108, 184, 255) : rgba(246, 194, 68, 255);
+        drawRect(rx + 161.0f, barY, 51.0f, barH, rgba(60, 38, 60, 220));
+        drawRect(rx + 161.0f, barY, 47.0f, barH, specCol);
+    }
+
+    void drawRetailScaleformHud() {
+        const float rightEdge = float(width()) - 28.0f;
+
+        // Top-right Rockstar Scaleform HUD: Pricedown cash + crisp protagonist portrait & weapon icon
+        const float portSz = 50.0f;
+        const float portX = rightEdge - portSz;
+        const float portY = 22.0f;
+        const uint32_t accent = (activeChar == 0) ? rgba(246, 108, 184, 240) : rgba(92, 196, 255, 240);
+        drawRect(portX - 2.0f, portY - 2.0f, portSz + 4.0f, portSz + 4.0f, rgba(8, 10, 14, 215));
+        drawRectOutline(portX - 2.0f, portY - 2.0f, portSz + 4.0f, portSz + 4.0f, 2.0f, accent);
+        if (IDirect3DTexture9* port = uiPortrait[activeChar])
+            drawSprite(port, portX, portY, portSz, portSz);
+
+        drawRightStyledText(fontArtDeco, portX - 12.0f, 20.0f,
+                            (activeChar == 0) ? "LUCIA" : "JASON", rgba(246, 248, 252), 0.78f);
+        drawRightStyledText(fontPricedown, portX - 12.0f, 44.0f,
+                            (activeChar == 0) ? "$2,480" : "$1,920", rgba(114, 226, 126), 0.80f);
+
+        if (activeVehicle >= 0) {
+            if (uiDrive) drawSprite(uiDrive, rightEdge - 38.0f, portY + portSz + 6.0f, 38.0f, 38.0f);
+        } else {
+            if (uiWeapon) drawSprite(uiWeapon, rightEdge - 42.0f, portY + portSz + 6.0f, 42.0f, 38.0f);
+        }
+
+        // Bottom-right authentic GTA V vehicle/speed + street/district callout in Leonida Art Deco & Robin Pro Bold
+        const float botY = float(height()) - 66.0f;
+        if (activeVehicle >= 0) {
+            const ParkedVehicle& v = vehicles[size_t(activeVehicle)];
+            const int mph = int(fabsf(v.speed) * 2.237f + 0.5f);
+            char vehBuf[64];
+            snprintf(vehBuf, sizeof vehBuf, "%s  %d MPH", v.label, mph);
+            drawRightStyledText(fontArtDeco, rightEdge, botY - 26.0f, vehBuf, rgba(255, 224, 118), 0.82f);
+        }
+        drawRightStyledText(fontArtDeco, rightEdge, botY + 2.0f, currentZoneName(), White, 0.78f);
+        drawRightStyledText(fontRobin, rightEdge, botY + 28.0f, "VICE CITY, LEONIDA", rgba(196, 212, 228), 0.74f);
+
+        // Top-left context-sensitive vehicle entry prompt (only when standing beside a car, like GTA V)
+        if (activeVehicle < 0) {
+            for (size_t i = 0; i < vehicles.size(); ++i) {
+                float dx = vehicles[i].pos.x - pos.x, dz = vehicles[i].pos.z - pos.z;
+                if (dx * dx + dz * dz < 7.5f * 7.5f && vehicles[i].model) {
+                    char prompt[64];
+                    snprintf(prompt, sizeof prompt, "Press Y to enter %s", vehicles[i].label);
+                    Vec2 psz = measureText(fontRobin ? fontRobin : defaultFont(), prompt, 0.88f);
+                    drawRect(26.0f, 24.0f, psz.x + 22.0f, 32.0f, rgba(8, 10, 14, 205));
+                    drawStyledText(fontRobin, 37.0f, 29.0f, prompt, rgba(244, 246, 250), 0.88f);
+                    break;
+                }
+            }
+        }
     }
 
     void drawHud() {
@@ -1711,23 +2441,25 @@ public:
             end2D();
             return;
         }
-        const float w = (hudMode == 2) ? 480.0f : 445.0f;
-        const float h = (hudMode == 2) ? 182.0f : 128.0f;
-        drawRect(16, 16, w, h, rgba(0, 0, 0, 150));
-        drawText(28, 24, "Leonida_X360", rgba(255, 200, 80), 1.5f);
-        drawTextf(28, 52, White, "%s  %.0f fps  tile %d,%d", platformName(), fpsSmoothed, tileX, tileZ);
-        drawTextf(28, 70, White, "pos %.0f %.0f %.0f  meshes %u  tex %u", pos.x, pos.y, pos.z,
-                  meshInstances, texturesLoaded);
-        drawTextf(28, 88, (statDraws >= kDrawBudget) ? rgba(255, 140, 120) : rgba(160, 255, 160),
-                  "draws %u / %u (tex %u)  inst %u", statDraws, kDrawBudget, statTexDraws, statInstances);
-        drawTextf(28, 106, White, "tris %u  geom %u KiB  far %u", statTriangles,
-                  unsigned(batchBytes / 1024), statFarLod);
+        drawRadarMinimap();
+        drawRetailScaleformHud();
+
+        // Developer profiler overlay strictly in hudMode == 2 ([X] toggle) so retail gameplay stays 100% clean
         if (hudMode == 2) {
-            drawTextf(28, 124, White, "batches %u  frustum %u  dist-culled %u", unsigned(batches.size()),
-                      statCandidates, statCulledDist);
-            drawTextf(28, 142, White, "archetypes %u  nodes %u", unsigned(residentArchs.size()), unsigned(statNodes));
-            drawTextf(28, 160, White, "tiles loaded %d  missing %d  tree %u KiB",
-                      tilesLoaded, tilesMissing, unsigned(cullTree.bytes() / 1024));
+            drawRect(24.0f, 22.0f, 440.0f, 118.0f, rgba(8, 12, 18, 195));
+            char line1[96], line2[96], line3[96], line4[96];
+            snprintf(line1, sizeof line1, "LEONIDA X360  |  %s %.0f FPS  tile %d,%d",
+                     platformName(), fpsSmoothed, tileX, tileZ);
+            snprintf(line2, sizeof line2, "Draws %u / %u (tex %u sky %u)  Skip %u",
+                     statDraws, kDrawBudget, statTexDraws, statSkyDraws, statBudgetSkipped);
+            snprintf(line3, sizeof line3, "Tris %u  Geom %u KiB  Tex %u  Inst %u",
+                     statTriangles, unsigned(batchBytes / 1024), texturesLoaded, statInstances);
+            snprintf(line4, sizeof line4, "Pos %.0f, %.0f  Meshes %u  Batches %u",
+                     pos.x, pos.z, meshInstances, unsigned(batches.size()));
+            drawStyledText(fontRobin, 34.0f, 28.0f, line1, rgba(255, 208, 96), 0.82f);
+            drawStyledText(fontRobin, 34.0f, 52.0f, line2, rgba(146, 244, 158), 0.82f);
+            drawStyledText(fontRobin, 34.0f, 76.0f, line3, White, 0.80f);
+            drawStyledText(fontRobin, 34.0f, 100.0f, line4, rgba(198, 212, 228), 0.80f);
         }
         end2D();
     }
@@ -1742,8 +2474,11 @@ public:
         meshCache.clear();
         for (auto& kv : closePatchMeshCache) delete kv.second;
         closePatchMeshCache.clear();
+        for (auto& kv : skyPatchMeshCache) delete kv.second;
+        skyPatchMeshCache.clear();
         worldTexCache.clear();
         closeTexCache.clear();
+        skyTexCache.clear();
         terrainSheetTexCache.clear();
         log("leonida: bye (tiles loaded %d, resident %u)", tilesLoaded, unsigned(resident.size()));
     }
