@@ -6,8 +6,8 @@ float4 Tint : register(c3);
 sampler2D Albedo : register(s0);
 float4 main(float3 n : TEXCOORD0, float2 uv : TEXCOORD1) : COLOR {
     float4 tex = tex2D(Albedo, uv);
-    clip(tex.a - 0.42);
+    clip(tex.a - (0.42 * Tint.w));
     float diffuse = saturate(dot(normalize(n), LightDir.xyz));
     float3 albedo = tex.rgb * Tint.rgb;
-    return float4(albedo * (Ambient.rgb + LightCol.rgb * diffuse), 1);
+    return float4(albedo * (Ambient.rgb + LightCol.rgb * diffuse), tex.a);
 }
