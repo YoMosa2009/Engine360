@@ -23,6 +23,12 @@ float4 main(float3 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) 
     float dist = max(length(toEye), 0.001);
 
     float3 lit = albedo * (hemiAmb + LightCol.rgb * diff);
+    // M38 filmic shoulder + grade: linear toe below 0.58, rational roll-off above (no hard clip), mid-grey contrast lift, mild saturation.
+    float3 over = max(lit - 0.58, 0.0);
+    float3 toned = min(lit, 0.58) + (over / (over + 0.42)) * 0.42;
+    float3 punchy = (toned - 0.42) * 1.12 + 0.42;
+    float lum = dot(punchy, float3(0.299, 0.587, 0.114));
+    float3 graded = saturate(lerp(float3(lum, lum, lum), punchy, 1.14));
 
     float fogDist = max(dist - FogHorizon.w, 0.0) * EyeFog.w;
     float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.82);
@@ -31,5 +37,5 @@ float4 main(float3 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) 
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
     float3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
-    return float4(lerp(lit, fogCol, fogAmt), tex.a);
+    return float4(lerp(graded, fogCol, fogAmt), tex.a);
 }

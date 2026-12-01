@@ -33,6 +33,12 @@ void main() {
     float spec = (nh8 * nh8) * LightDir.w * clamp(ndl, 0.0, 1.0);
 
     vec3 lit = albedo * (hemiAmb + LightCol.rgb * diff) + LightCol.rgb * spec;
+    // M38 filmic shoulder + grade: linear toe below 0.58, rational roll-off above (no hard clip), mid-grey contrast lift, mild saturation.
+    vec3 over = max(lit - 0.58, 0.0);
+    vec3 toned = min(lit, vec3(0.58)) + (over / (over + 0.42)) * 0.42;
+    vec3 punchy = (toned - 0.42) * 1.12 + 0.42;
+    float lum = dot(punchy, vec3(0.299, 0.587, 0.114));
+    vec3 graded = clamp(mix(vec3(lum), punchy, 1.14), 0.0, 1.0);
 
     float fogDist = max(dist - FogHorizon.w, 0.0) * EyeFog.w;
     float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.82);
@@ -41,5 +47,5 @@ void main() {
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
     vec3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
-    outColor = vec4(mix(lit, fogCol, fogAmt), 1.0);
+    outColor = vec4(mix(graded, fogCol, fogAmt), 1.0);
 }

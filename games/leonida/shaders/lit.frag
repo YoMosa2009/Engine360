@@ -41,5 +41,11 @@ void main() {
     vec3 reflSky = mix(vec3(0.45, 0.52, 0.60), vec3(0.74, 0.86, 0.98), clamp(nrm.y * 0.65 + 0.35, 0.0, 1.0));
 
     vec3 lit = albedo * (hemiAmb + LightCol.rgb * diff) + reflSky * fresnel + LightCol.rgb * spec;
-    outColor = vec4(lit, tex.a * Tint.w);
+    // M38 filmic shoulder + grade: linear toe below 0.58, rational roll-off above (no hard clip), mid-grey contrast lift, mild saturation.
+    vec3 over = max(lit - 0.58, 0.0);
+    vec3 toned = min(lit, vec3(0.58)) + (over / (over + 0.42)) * 0.42;
+    vec3 punchy = (toned - 0.42) * 1.12 + 0.42;
+    float lum = dot(punchy, vec3(0.299, 0.587, 0.114));
+    vec3 graded = clamp(mix(vec3(lum), punchy, 1.14), 0.0, 1.0);
+    outColor = vec4(graded, tex.a * Tint.w);
 }

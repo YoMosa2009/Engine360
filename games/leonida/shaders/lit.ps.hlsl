@@ -37,5 +37,11 @@ float4 main(float3 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) 
     float3 reflSky = lerp(float3(0.45, 0.52, 0.60), float3(0.74, 0.86, 0.98), saturate(nrm.y * 0.65 + 0.35));
 
     float3 lit = albedo * (hemiAmb + LightCol.rgb * diff) + reflSky * fresnel + LightCol.rgb * spec;
-    return float4(lit, tex.a * Tint.w);
+    // M38 filmic shoulder + grade: linear toe below 0.58, rational roll-off above (no hard clip), mid-grey contrast lift, mild saturation.
+    float3 over = max(lit - 0.58, 0.0);
+    float3 toned = min(lit, 0.58) + (over / (over + 0.42)) * 0.42;
+    float3 punchy = (toned - 0.42) * 1.12 + 0.42;
+    float lum = dot(punchy, float3(0.299, 0.587, 0.114));
+    float3 graded = saturate(lerp(float3(lum, lum, lum), punchy, 1.14));
+    return float4(graded, tex.a * Tint.w);
 }

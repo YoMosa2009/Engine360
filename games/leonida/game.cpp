@@ -2038,8 +2038,9 @@ public:
         setVertexConstants(4, world.m, 4);
 
         Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, specBoost};
-        Vec4 lCol{1.04f, 0.96f, 0.86f, 1.0f};
-        Vec4 lAmb{0.45f, 0.51f, 0.60f, clearcoat};
+        // M38: lower sky ambient + warmer sun (contrast); the shader's filmic shoulder rolls highlights off.
+        Vec4 lCol{1.16f, 1.03f, 0.86f, 1.0f};
+        Vec4 lAmb{0.33f, 0.38f, 0.47f, clearcoat};
         Vec4 ePos{eye.x, eye.y, eye.z, 0.0f};
         setPixelConstants(0, &lDir.x, 1);
         setPixelConstants(1, &lCol.x, 1);
@@ -2147,8 +2148,10 @@ public:
         // Leonida warm coastal sun + hemisphere sky/ground bounce + exponential horizon haze
         Vec3 sunDir = normalize({0.42f, 0.78f, 0.46f});
         Vec4 light{sunDir.x, sunDir.y, sunDir.z, 0.16f};
-        Vec4 lightCol{1.04f, 0.96f, 0.85f, 1.0f};
-        Vec4 ambient{0.44f, 0.50f, 0.60f, 1.0f};
+        // M38: was sun 1.04 + ambient 0.50 (=1.5x albedo, clipped facades to paper-white). Lower ambient, warmer
+        // sun, and the shader's filmic shoulder now keeps albedo rich and shade sides blue-dark.
+        Vec4 lightCol{1.16f, 1.03f, 0.86f, 1.0f};
+        Vec4 ambient{0.32f, 0.37f, 0.46f, 1.0f};
         Vec4 eyeFog{eye.x, eye.y, eye.z, 0.00145f};
         Vec4 fogHorizon{0.745f, 0.847f, 0.925f, 115.0f};
         setPixelConstants(0, &light.x, 1);
