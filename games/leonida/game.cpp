@@ -31,10 +31,11 @@ constexpr unsigned kDrawBudget = 900;     // docs/XBOX360_OPTIMIZATION_PLAN.md: 
 constexpr unsigned kLodCount = 3;
 constexpr float kFarPlane = 900.0f;
 constexpr float kCellSize = 64.0f;        // ground grid & untextured box cell size
-constexpr float kTexCellSize = 128.0f;    // textured real-mesh cell size (keeps draws << 900)
+constexpr float kTexCellSize = 256.0f;    // textured real-mesh supercell size (merges textures across 256 m blocks)
+constexpr int kNearCellRadius = 1;        // 3x3 supercells (768 m x 768 m) keep baked near-mesh VBs resident
 constexpr float kSmallLodDist = 60.0f;    // untextured boxes at or below this lodDist batch separately
 constexpr size_t kBatchMaxVerts = 65535;  // 16-bit indices
-constexpr float kMeshLodDist = 180.0f;    // beyond this cell distance, real meshes draw as 1 far box batch/cell
+constexpr float kMeshLodDist = 250.0f;    // beyond this supercell distance, real meshes draw as 1 far box batch/cell
 constexpr float kUvScale = 16.0f;         // SHORT2N UV range: [-16, +16] at 0.00049 UV precision
 const Vec3 kDistrictCentre{-1193.0f, 0.0f, 3.0f};
 
@@ -164,11 +165,19 @@ struct Inst {
     uint8_t lod = 0xFF;
 };
 
-// Real archetype mesh (`E3P2`: positions + normals + UVs + u64 colour texture hash; `E3P1` fallback).
+// Real archetype mesh (`E3P3` multi-part: positions + normals + UVs + per-part u64 colour texture hash; `E3P2`/`E3P1` fallback).
+struct MeshPart {
+    uint32_t firstIdx = 0;
+    uint32_t idxCount = 0;
+    uint32_t vFirst = 0;
+    uint32_t vCount = 0;
+    uint64_t texHash = 0;
+};
+
 struct ArchMesh {
     std::vector<Vertex> v;
     std::vector<uint16_t> i;
-    uint64_t texHash = 0;
+    std::vector<MeshPart> parts;
 };
 
 enum BatchLodMode : uint8_t { kBatchAlways = 0, kBatchNearMesh = 1, kBatchFarBox = 2 };
@@ -183,6 +192,7 @@ struct CellBatch {
     float reach = 0;         // draw distance: largest (lodDist * 4 + 24) in the batch
     float lodX = 0, lodZ = 0;// cell centre for seamless near-mesh <-> far-box switching
     BatchLodMode lodMode = kBatchAlways;
+    bool cutout = false;     // true for DXT5 alpha-cutout batches (foliage, fences, decals)
     Vec4 centerScale{0, 0, 0, kUvScale};  // VS c4: xyz = AABB centre, w = kUvScale
     Vec4 halfExt{1, 1, 1, 0};             // VS c5: xyz = AABB half-extent
     Vec4 tint{1, 1, 1, 1};
@@ -222,38 +232,78 @@ inline float rdF32(const uint8_t* p) {
 bool loadArchMesh(const char* relative, ArchMesh& m) {
     std::vector<uint8_t> bytes;
     if (!readFile(relative, bytes) || bytes.size() < 36) return false;
-    const bool v2 = memcmp(bytes.data(), "E3P2", 4) == 0;
-    if (!v2 && memcmp(bytes.data(), "E3P1", 4) != 0) return false;
+    const bool v3 = memcmp(bytes.data(), "E3P3", 4) == 0;
+    const bool v2 = !v3 && memcmp(bytes.data(), "E3P2", 4) == 0;
+    if (!v3 && !v2 && memcmp(bytes.data(), "E3P1", 4) != 0) return false;
     const uint8_t* b = bytes.data();
     const uint32_t nv = rdU32(b + 4), ni = rdU32(b + 8);
-    const size_t hdrBytes = v2 ? 44 : 36;
-    const size_t vStride = v2 ? 32 : 24;
+    const uint32_t np = v3 ? rdU32(b + 12) : 1u;
+    const size_t hdrBytes = v3 ? (40 + size_t(np) * 16) : (v2 ? 44 : 36);
+    const size_t vStride = (v3 || v2) ? 32 : 24;
     const size_t need = hdrBytes + size_t(nv) * vStride + size_t(ni) * 2;
-    if (nv == 0 || nv > 65535 || ni % 3 || need > bytes.size()) return false;
-    m.texHash = v2 ? rdU64(b + 36) : 0;
+    if (nv == 0 || nv > 65535 || np == 0 || np > 256 || ni % 3 || need > bytes.size()) return false;
+
+    m.parts.clear();
+    m.parts.reserve(np);
+    if (v3) {
+        const uint8_t* pp = b + 40;
+        for (uint32_t k = 0; k < np; k++, pp += 16) {
+            MeshPart mp;
+            mp.firstIdx = rdU32(pp);
+            mp.idxCount = rdU32(pp + 4);
+            mp.texHash = rdU64(pp + 8);
+            if (mp.idxCount == 0 || mp.idxCount % 3 || mp.firstIdx + mp.idxCount > ni) return false;
+            m.parts.push_back(mp);
+        }
+    } else {
+        MeshPart mp;
+        mp.firstIdx = 0;
+        mp.idxCount = ni;
+        mp.texHash = v2 ? rdU64(b + 36) : 0;
+        m.parts.push_back(mp);
+    }
+
     m.v.resize(nv);
     const uint8_t* p = b + hdrBytes;
-    double uSum = 0, vSum = 0;
+    const bool hasUv = v3 || v2;
     for (uint32_t k = 0; k < nv; k++, p += vStride) {
-        float u = v2 ? rdF32(p + 24) : 0.0f;
-        float v = v2 ? rdF32(p + 28) : 0.0f;
+        float u = hasUv ? rdF32(p + 24) : 0.0f;
+        float v = hasUv ? rdF32(p + 28) : 0.0f;
         if (!isfinite(u)) u = 0.0f;
         if (!isfinite(v)) v = 0.0f;
-        uSum += u, vSum += v;
         m.v[k] = {rdF32(p), rdF32(p + 4), rdF32(p + 8), rdF32(p + 12), rdF32(p + 16), rdF32(p + 20), u, v};
     }
-    // Shift UVs by an integer period so wrap-addressed UVs stay well inside [-16, +16].
-    if (v2 && nv > 0) {
-        float uShift = floorf(float(uSum / double(nv)));
-        float vShift = floorf(float(vSum / double(nv)));
-        for (Vertex& vx : m.v) vx.u -= uShift, vx.v -= vShift;
-    }
+
     m.i.resize(ni);
     for (uint32_t k = 0; k < ni; k++, p += 2) {
         uint16_t s;
         memcpy(&s, p, 2);
         m.i[k] = kSwapBytes ? uint16_t((s >> 8) | (s << 8)) : s;
         if (m.i[k] >= nv) return false;
+    }
+
+    for (MeshPart& mp : m.parts) {
+        uint16_t vmin = 65535, vmax = 0;
+        for (uint32_t k = 0; k < mp.idxCount; k++) {
+            uint16_t vi = m.i[mp.firstIdx + k];
+            if (vi < vmin) vmin = vi;
+            if (vi > vmax) vmax = vi;
+        }
+        mp.vFirst = vmin;
+        mp.vCount = uint32_t(vmax) - uint32_t(vmin) + 1u;
+        if (v2 && mp.vCount > 0) {
+            double uSum = 0, vSum = 0;
+            for (uint32_t k = 0; k < mp.vCount; k++) {
+                uSum += m.v[mp.vFirst + k].u;
+                vSum += m.v[mp.vFirst + k].v;
+            }
+            float uShift = floorf(float(uSum / double(mp.vCount)));
+            float vShift = floorf(float(vSum / double(mp.vCount)));
+            for (uint32_t k = 0; k < mp.vCount; k++) {
+                m.v[mp.vFirst + k].u -= uShift;
+                m.v[mp.vFirst + k].v -= vShift;
+            }
+        }
     }
     return true;
 }
@@ -341,6 +391,7 @@ class LeonidaGame : public Game {
     IDirect3DPixelShader9* ps = nullptr;
     IDirect3DVertexShader9* batchVs = nullptr;
     IDirect3DPixelShader9* batchPs = nullptr;
+    IDirect3DPixelShader9* batchCutoutPs = nullptr;
     IDirect3DTexture9 *terrainTex = nullptr, *white = nullptr;
     Sound* jumpSound = nullptr;
 
@@ -353,6 +404,7 @@ class LeonidaGame : public Game {
     std::unordered_set<uint32_t> meshManifest;
     std::unordered_map<uint64_t, IDirect3DTexture9*> worldTexCache;
     std::unordered_set<uint64_t> texManifest;
+    std::unordered_set<uint64_t> cutoutTexSet;
     bool manifestRead = false, manifestOk = false;
     bool texManifestRead = false, texManifestOk = false;
 
@@ -403,7 +455,12 @@ class LeonidaGame : public Game {
                     if (d < 0) ok = false;
                     else h = (h << 4) | uint64_t(d);
                 }
-                if (ok) texManifest.insert(h);
+                if (ok) {
+                    texManifest.insert(h);
+                    size_t c = i + 16;
+                    while (c < e && (bytes[c] == ' ' || bytes[c] == '\t')) c++;
+                    if (c < e && bytes[c] == '1') cutoutTexSet.insert(h);
+                }
             }
             i = e + 1;
             if (i < bytes.size() && bytes[i - 1] == '\r' && bytes[i] == '\n') i++;
@@ -502,6 +559,7 @@ class LeonidaGame : public Game {
     std::vector<uint32_t> visible;
     std::vector<std::pair<float, uint32_t>> drawOrder;
     int tileX = -9999, tileZ = -9999, windowX = -9999, windowZ = -9999;
+    int nearCellX = -9999, nearCellZ = -9999;
     int tilesLoaded = 0, tilesMissing = 0;
     unsigned statCandidates = 0, statDraws = 0, statTexDraws = 0, statCulledDist = 0, statInstances = 0, statTriangles = 0;
     unsigned statBudgetSkipped = 0, statFarLod = 0;
@@ -536,8 +594,28 @@ class LeonidaGame : public Game {
         return &tiles.back();
     }
 
+    void rebuildCullTree() {
+        groupSource.resize(batches.size());
+        for (uint32_t i = 0; i < groupSource.size(); i++) groupSource[i] = i;
+        groupOffsets.assign({0u, uint32_t(batches.size())});
+        const std::vector<CellBatch>& bs = batches;
+        cullTree.build(groupSource, groupOffsets, [&bs](uint32_t id) {
+            const CellBatch& b = bs[id];
+            std::array<float, 4> s{b.center.x, b.center.y, b.center.z, b.radius};
+            return s;
+        });
+    }
+
+    void rebuildNearCells(int ncx, int ncz) {
+        nearCellX = ncx, nearCellZ = ncz;
+        buildBatches(false);
+        rebuildCullTree();
+    }
+
     void rebuildWindow(int cx, int cz) {
         windowX = cx, windowZ = cz;
+        nearCellX = int(floorf(pos.x / kTexCellSize));
+        nearCellZ = int(floorf(pos.z / kTexCellSize));
         resident.clear();
         residentArchs.clear();
         groupSource.clear();
@@ -550,16 +628,8 @@ class LeonidaGame : public Game {
                 groupOffsets.push_back(uint32_t(resident.size()));
             }
         }
-        buildBatches();
-        groupSource.resize(batches.size());
-        for (uint32_t i = 0; i < groupSource.size(); i++) groupSource[i] = i;
-        groupOffsets.assign({0u, uint32_t(batches.size())});
-        const std::vector<CellBatch>& bs = batches;
-        cullTree.build(groupSource, groupOffsets, [&bs](uint32_t id) {
-            const CellBatch& b = bs[id];
-            std::array<float, 4> s{b.center.x, b.center.y, b.center.z, b.radius};
-            return s;
-        });
+        buildBatches(true);
+        rebuildCullTree();
         log("leonida: window (%d,%d) resident=%u instances (%u real meshes [%u textured], %u boxes; %u meshes, %u textures loaded), "
             "%u archetypes -> %u batches, %u KiB geometry (16 B/v), tree=%u KiB",
             cx, cz, unsigned(resident.size()), meshInstances, texturedInstances, boxInstances,
@@ -599,7 +669,8 @@ class LeonidaGame : public Game {
 
     void emitCompactBatch(const std::vector<Vertex>& v, const std::vector<uint16_t>& idx,
                           Vec3 lo, Vec3 hi, float reach, unsigned instCount,
-                          IDirect3DTexture9* tex, Vec4 tint, BatchLodMode lodMode, float lodX, float lodZ) {
+                          IDirect3DTexture9* tex, Vec4 tint, BatchLodMode lodMode, float lodX, float lodZ,
+                          bool cutout = false) {
         if (v.empty() || idx.empty()) return;
         Vec3 center = (lo + hi) * 0.5f;
         Vec3 half = (hi - lo) * 0.5f;
@@ -622,6 +693,7 @@ class LeonidaGame : public Game {
         b.radius = length(half);
         b.reach = reach;
         b.lodMode = lodMode;
+        b.cutout = cutout;
         b.lodX = lodX, b.lodZ = lodZ;
         b.centerScale = {center.x, center.y, center.z, kUvScale};
         b.halfExt = {half.x, half.y, half.z, 0.0f};
@@ -630,38 +702,62 @@ class LeonidaGame : public Game {
         batches.push_back(b);
     }
 
-    void buildBatches() {
+    void buildBatches(bool rebuildSolids) {
         releaseBatches();
         meshInstances = boxInstances = texturedInstances = 0;
-        solids.clear();
-        for (const Inst& n : resident) addSolid(n.world);
+        if (rebuildSolids) {
+            solids.clear();
+            for (const Inst& n : resident) addSolid(n.world);
+        }
 
-        struct MeshItem {
+        struct MeshPartItem {
             uint64_t cellKey;
             uint64_t texKey;
             uint32_t id;
+            uint16_t partIdx;
+            bool cutout;
             const ArchMesh* am;
             IDirect3DTexture9* tex;
             float cellCx, cellCz;
         };
-        std::vector<MeshItem> meshItems;
+        struct FarInstItem {
+            uint64_t cellKey;
+            uint32_t id;
+            float cellCx, cellCz;
+        };
+        std::vector<MeshPartItem> meshItems;
+        std::vector<FarInstItem> farItems;
         std::vector<std::pair<uint64_t, uint32_t>> boxOrder;
-        meshItems.reserve(resident.size() / 4);
+        meshItems.reserve(resident.size() / 2);
+        farItems.reserve(resident.size());
         boxOrder.reserve(resident.size());
 
         for (uint32_t id = 0; id < resident.size(); id++) {
             const Inst& n = resident[id];
             const ArchMesh* am = meshFor(n.nameHash);
-            if (am) {
+            if (am && !am->parts.empty()) {
                 int tgx = int(floorf(n.center.x / kTexCellSize));
                 int tgz = int(floorf(n.center.z / kTexCellSize));
                 uint64_t cellKey = (uint64_t(uint32_t(tgx + 0x8000)) << 32) | uint32_t(tgz + 0x8000);
-                IDirect3DTexture9* tex = am->texHash ? worldTexFor(am->texHash) : nullptr;
-                uint64_t texKey = tex ? am->texHash : 0;
-                meshItems.push_back({cellKey, texKey, id, am, tex,
-                                     (float(tgx) + 0.5f) * kTexCellSize, (float(tgz) + 0.5f) * kTexCellSize});
+                float cellCx = (float(tgx) + 0.5f) * kTexCellSize;
+                float cellCz = (float(tgz) + 0.5f) * kTexCellSize;
+                const bool inNearWindow = (abs(tgx - nearCellX) <= kNearCellRadius) &&
+                                          (abs(tgz - nearCellZ) <= kNearCellRadius);
+                bool anyTex = false;
+                for (size_t pi = 0; pi < am->parts.size(); pi++) {
+                    const MeshPart& mp = am->parts[pi];
+                    IDirect3DTexture9* tex = (inNearWindow && mp.texHash) ? worldTexFor(mp.texHash) : nullptr;
+                    if (mp.texHash && (tex || (!inNearWindow && (!texManifestOk || texManifest.count(mp.texHash)))))
+                        anyTex = true;
+                    if (inNearWindow) {
+                        uint64_t texKey = tex ? mp.texHash : 0;
+                        bool cut = tex && cutoutTexSet.count(mp.texHash) > 0;
+                        meshItems.push_back({cellKey, texKey, id, uint16_t(pi), cut, am, tex, cellCx, cellCz});
+                    }
+                }
+                farItems.push_back({cellKey, id, cellCx, cellCz});
                 meshInstances++;
-                if (tex) texturedInstances++;
+                if (anyTex) texturedInstances++;
             } else {
                 const uint32_t gx = uint32_t(int(floorf(n.center.x / kCellSize)) + 0x8000);
                 const uint32_t gz = uint32_t(int(floorf(n.center.z / kCellSize)) + 0x8000);
@@ -675,89 +771,96 @@ class LeonidaGame : public Game {
         std::vector<uint16_t> boxI, idx;
         buildUnitBox(boxV, boxI, false);
 
-        // 1. Real meshes: near batches grouped by (128 m cell, texture), plus 1 shared far-LOD box batch per 128 m cell.
-        std::sort(meshItems.begin(), meshItems.end(), [](const MeshItem& a, const MeshItem& b) {
+        // 1a. Near real-mesh parts within the 3x3 supercell window, grouped by (256 m cell, cutout, texture):
+        std::sort(meshItems.begin(), meshItems.end(), [](const MeshPartItem& a, const MeshPartItem& b) {
             if (a.cellKey != b.cellKey) return a.cellKey < b.cellKey;
+            if (a.cutout != b.cutout) return a.cutout < b.cutout;
             if (a.texKey != b.texKey) return a.texKey < b.texKey;
-            return a.id < b.id;
+            if (a.id != b.id) return a.id < b.id;
+            return a.partIdx < b.partIdx;
         });
 
-        size_t m = 0;
-        while (m < meshItems.size()) {
-            const uint64_t cellKey = meshItems[m].cellKey;
-            const float cellCx = meshItems[m].cellCx, cellCz = meshItems[m].cellCz;
-            size_t cellEnd = m;
-            while (cellEnd < meshItems.size() && meshItems[cellEnd].cellKey == cellKey) cellEnd++;
-
-            // Near textured/untextured real-mesh runs within this 128 m cell:
-            size_t i = m;
-            while (i < cellEnd) {
-                const uint64_t texKey = meshItems[i].texKey;
-                IDirect3DTexture9* tex = meshItems[i].tex;
-                v.clear();
-                idx.clear();
-                Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
-                float reach = 0;
-                size_t j = i;
-                for (; j < cellEnd && meshItems[j].texKey == texKey; j++) {
-                    const Inst& n = resident[meshItems[j].id];
-                    const ArchMesh* am = meshItems[j].am;
-                    if (v.size() + am->v.size() > kBatchMaxVerts) break;
-                    const uint16_t base = uint16_t(v.size());
-                    for (const Vertex& c : am->v) {
-                        Vec3 p = transformPoint({c.px, c.py, c.pz}, n.meshWorld);
-                        Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.meshWorld));
-                        v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, c.u, c.v});
-                        lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
-                        hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
-                    }
-                    for (uint16_t k : am->i) idx.push_back(uint16_t(base + k));
-                    reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
+        size_t i = 0;
+        while (i < meshItems.size()) {
+            const uint64_t cellKey = meshItems[i].cellKey;
+            const bool cutout = meshItems[i].cutout;
+            const uint64_t texKey = meshItems[i].texKey;
+            IDirect3DTexture9* tex = meshItems[i].tex;
+            const float cellCx = meshItems[i].cellCx, cellCz = meshItems[i].cellCz;
+            v.clear();
+            idx.clear();
+            Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+            float reach = 0;
+            size_t j = i;
+            for (; j < meshItems.size() && meshItems[j].cellKey == cellKey &&
+                   meshItems[j].cutout == cutout && meshItems[j].texKey == texKey;
+                 j++) {
+                const Inst& n = resident[meshItems[j].id];
+                const ArchMesh* am = meshItems[j].am;
+                const MeshPart& mp = am->parts[meshItems[j].partIdx];
+                if (v.size() + mp.vCount > kBatchMaxVerts) break;
+                const uint16_t base = uint16_t(v.size());
+                for (uint32_t vk = 0; vk < mp.vCount; vk++) {
+                    const Vertex& c = am->v[mp.vFirst + vk];
+                    Vec3 p = transformPoint({c.px, c.py, c.pz}, n.meshWorld);
+                    Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.meshWorld));
+                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, c.u, c.v});
+                    lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
+                    hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
                 }
-                if (j == i) { i++; continue; }
-                Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
-                if (!tex) {
-                    float shade = 0.72f + 0.18f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
-                    tint = {shade, shade * 0.97f, shade * 0.92f, 1.0f};
+                for (uint32_t ik = 0; ik < mp.idxCount; ik++) {
+                    uint16_t localVi = uint16_t(am->i[mp.firstIdx + ik] - mp.vFirst);
+                    idx.push_back(uint16_t(base + localVi));
                 }
-                emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchNearMesh, cellCx, cellCz);
-                i = j;
+                reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
             }
-
-            // Shared far-LOD proxy-box batch for all real-mesh instances in this 128 m cell:
-            size_t fi = m;
-            while (fi < cellEnd) {
-                v.clear();
-                idx.clear();
-                Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
-                float reach = 0;
-                size_t fj = fi;
-                for (; fj < cellEnd; fj++) {
-                    if (v.size() + boxV.size() > kBatchMaxVerts) break;
-                    const Inst& n = resident[meshItems[fj].id];
-                    const uint16_t base = uint16_t(v.size());
-                    for (const Vertex& c : boxV) {
-                        Vec3 p = transformPoint({c.px, c.py, c.pz}, n.world);
-                        Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.world));
-                        v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, c.u, c.v});
-                        lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
-                        hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
-                    }
-                    for (uint16_t k : boxI) idx.push_back(uint16_t(base + k));
-                    reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
-                }
-                if (fj == fi) { fi++; continue; }
-                float shade = 0.70f + 0.20f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
-                emitCompactBatch(v, idx, lo, hi, reach, unsigned(fj - fi), nullptr,
-                                 {shade, shade * 0.97f, shade * 0.92f, 1.0f}, kBatchFarBox, cellCx, cellCz);
-                fi = fj;
+            if (j == i) { i++; continue; }
+            Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+            if (!tex) {
+                float shade = 0.72f + 0.18f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
+                tint = {shade, shade * 0.97f, shade * 0.92f, 1.0f};
             }
-            m = cellEnd;
+            emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchNearMesh, cellCx, cellCz, cutout);
+            i = j;
+        }
+
+        // 1b. Shared far-LOD proxy-box batch (1 box per instance) for every 256 m supercell:
+        std::sort(farItems.begin(), farItems.end(), [](const FarInstItem& a, const FarInstItem& b) {
+            return a.cellKey != b.cellKey ? a.cellKey < b.cellKey : a.id < b.id;
+        });
+        size_t fi = 0;
+        while (fi < farItems.size()) {
+            const uint64_t cellKey = farItems[fi].cellKey;
+            const float cellCx = farItems[fi].cellCx, cellCz = farItems[fi].cellCz;
+            v.clear();
+            idx.clear();
+            Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+            float reach = 0;
+            size_t fj = fi;
+            for (; fj < farItems.size() && farItems[fj].cellKey == cellKey; fj++) {
+                if (v.size() + boxV.size() > kBatchMaxVerts) break;
+                const Inst& n = resident[farItems[fj].id];
+                const uint16_t base = uint16_t(v.size());
+                for (const Vertex& c : boxV) {
+                    Vec3 p = transformPoint({c.px, c.py, c.pz}, n.world);
+                    Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.world));
+                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, c.u, c.v});
+                    lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
+                    hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
+                }
+                for (uint16_t k : boxI) idx.push_back(uint16_t(base + k));
+                reach = fmaxf(reach, n.lodDist * 4.0f + 24.0f);
+            }
+            if (fj == fi) { fi++; continue; }
+            float shade = 0.70f + 0.20f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
+            emitCompactBatch(v, idx, lo, hi, reach, unsigned(fj - fi), nullptr,
+                             {shade, shade * 0.97f, shade * 0.92f, 1.0f}, kBatchFarBox, cellCx, cellCz);
+            fi = fj;
         }
 
         // 2. Unmatched placements: untextured proxy boxes batched by (64 m cell, size class).
         std::sort(boxOrder.begin(), boxOrder.end());
-        size_t i = 0;
+        i = 0;
         while (i < boxOrder.size()) {
             const uint64_t key = boxOrder[i].first;
             v.clear();
@@ -961,7 +1064,8 @@ public:
         ps = pixelShader("lit");
         batchVs = vertexShader("batch");
         batchPs = pixelShader("batch");
-        if (!decl || !batchDecl || !vs || !ps || !batchVs || !batchPs) return false;
+        batchCutoutPs = pixelShader("batch_cutout");
+        if (!decl || !batchDecl || !vs || !ps || !batchVs || !batchPs || !batchCutoutPs) return false;
 
         tileModel = loadModel("models/tile_8_0.e3m");
         detailModel = loadModel("models/tile_6_0.e3m");
@@ -1024,7 +1128,14 @@ public:
         const float gridOrigin = -float(kTileBias) * kTileSize;
         tileX = stableWorldTile(pos.x, gridOrigin, kTileSize, 2 * kTileBias, tileX + kTileBias) - kTileBias;
         tileZ = stableWorldTile(pos.z, gridOrigin, kTileSize, 2 * kTileBias, tileZ + kTileBias) - kTileBias;
-        if (tileX != windowX || tileZ != windowZ) rebuildWindow(tileX, tileZ);
+        if (tileX != windowX || tileZ != windowZ) {
+            rebuildWindow(tileX, tileZ);
+        } else {
+            const float scOrigin = -float(kTileBias) * kTexCellSize;
+            int scx = stableWorldTile(pos.x, scOrigin, kTexCellSize, 4 * kTileBias, nearCellX + 2 * kTileBias) - 2 * kTileBias;
+            int scz = stableWorldTile(pos.z, scOrigin, kTexCellSize, 4 * kTileBias, nearCellZ + 2 * kTileBias) - 2 * kTileBias;
+            if (scx != nearCellX || scz != nearCellZ) rebuildNearCells(scx, scz);
+        }
 
         if (dt > 1e-5f) fpsSmoothed = lerpf(fpsSmoothed, 1.0f / dt, 0.08f);
     }
@@ -1101,7 +1212,10 @@ public:
                 if (b.lodMode == kBatchNearMesh && farCell) continue;
                 if (b.lodMode == kBatchFarBox && !farCell) continue;
             }
-            drawOrder.push_back({dist, id});
+            // Draw opaque geometry front-to-back first for early-Z, then alpha-cutout batches;
+            // lightly prioritize multi-instance / architectural batches so tiny props never starve landmarks.
+            float sortKey = dist + (b.cutout ? 10000.0f : 0.0f) - fminf(float(b.triangles) * 0.01f, 35.0f);
+            drawOrder.push_back({sortKey, id});
         }
         std::sort(drawOrder.begin(), drawOrder.end());
 
@@ -1109,12 +1223,19 @@ public:
         d->SetVertexDeclaration(batchDecl);
         d->SetVertexShader(batchVs);
         d->SetPixelShader(batchPs);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
         setVertexConstants(0, viewProj.m, 4);
 
         IDirect3DTexture9* boundTex = nullptr;
+        bool boundCutout = false;
         for (const auto& e : drawOrder) {
             if (statDraws >= kDrawBudget) { statBudgetSkipped++; continue; }
             const CellBatch& b = batches[e.second];
+            if (b.cutout != boundCutout) {
+                boundCutout = b.cutout;
+                d->SetPixelShader(boundCutout ? batchCutoutPs : batchPs);
+                d->SetRenderState(D3DRS_CULLMODE, boundCutout ? D3DCULL_NONE : D3DCULL_CCW);
+            }
             float boxConsts[8] = {b.centerScale.x, b.centerScale.y, b.centerScale.z, b.centerScale.w,
                                   b.halfExt.x, b.halfExt.y, b.halfExt.z, b.halfExt.w};
             setVertexConstants(4, boxConsts, 2);
@@ -1132,6 +1253,7 @@ public:
             statInstances += b.instances;
             statTriangles += b.triangles;
         }
+        if (boundCutout) d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
         if (frameIndex() % 60 == 0)
             log("leonida: frame %u tile %d,%d resident %u batches %u cull %u distcull %u draws %u (tex %u) "
                 "instances %u tris %u farlod %u budgetskip %u geom %u KiB",
