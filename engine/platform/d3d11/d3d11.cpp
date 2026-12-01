@@ -684,6 +684,7 @@ HRESULT IDirect3DDevice9::Clear(DWORD, const void*, DWORD flags, D3DCOLOR color,
 HRESULT IDirect3DDevice9::BeginScene() { return S_OK; }
 HRESULT IDirect3DDevice9::EndScene() { return S_OK; }
 HRESULT IDirect3DDevice9::Present(const RECT*, const RECT*, HWND, const void*) {
+    if (!g_swap) return S_OK;  // headless: rendering goes to an offscreen back buffer
     HRESULT hr = g_swap->Present(g_presentInterval, 0);
     // Flip-model swap chains unbind the back buffer after Present.
     S.upOffset = 0;
@@ -790,8 +791,12 @@ HRESULT IDirect3DDevice9::DrawPrimitiveUP(D3DPRIMITIVETYPE type, UINT count, con
 HRESULT IDirect3D9::CreateDevice(UINT, D3DDEVTYPE, HWND window, DWORD, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL got;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3,
-                                   D3D11_SDK_VERSION, &g_device, &got, &g_ctx);
+    // E360_HEADLESS=1 (opt-in, for capture on machines without a desktop session such as a
+    // Windows service or SSH): render with WARP into an offscreen back buffer, no swap chain.
+    char headlessEnv[8] = {};
+    const bool headless = GetEnvironmentVariableA("E360_HEADLESS", headlessEnv, sizeof headlessEnv) && headlessEnv[0] == '1';
+    HRESULT hr = D3D11CreateDevice(nullptr, headless ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3, D3D11_SDK_VERSION, &g_device, &got, &g_ctx);
     if (FAILED(hr)) return hr;
     IDXGIDevice* dxgiDevice = nullptr;
     IDXGIAdapter* adapter = nullptr;
@@ -810,13 +815,22 @@ HRESULT IDirect3D9::CreateDevice(UINT, D3DDEVTYPE, HWND window, DWORD, D3DPRESEN
 #ifdef E360_UWP
     hr = factory->CreateSwapChainForCoreWindow(g_device, (IUnknown*)g_e360CoreWindow, &sd, nullptr, &g_swap);
 #else
-    hr = factory->CreateSwapChainForHwnd(g_device, (HWND)window, &sd, nullptr, nullptr, &g_swap);
+    hr = headless ? S_OK : factory->CreateSwapChainForHwnd(g_device, (HWND)window, &sd, nullptr, nullptr, &g_swap);
 #endif
     factory->Release(), adapter->Release(), dxgiDevice->Release();
     if (FAILED(hr)) return hr;
     g_presentInterval = pp->PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? 0 : 1;
     ID3D11Texture2D* back = nullptr;
-    g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    if (g_swap) {
+        g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    } else {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = sd.Width, td.Height = sd.Height, td.MipLevels = 1, td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM, td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT, td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        hr = g_device->CreateTexture2D(&td, nullptr, &back);
+        if (FAILED(hr)) return hr;
+    }
     S.backbuffer = makeSurface(sd.Width, sd.Height, D3DFMT_X8R8G8B8, false, true, back);
     S.rt = S.backbuffer;
     if (pp->EnableAutoDepthStencil) {

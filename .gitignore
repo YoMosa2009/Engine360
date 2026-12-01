@@ -8,3 +8,4 @@ __pycache__/
 *.elf
 toolchain/
 tools/local.env
+games/*/data/ 
