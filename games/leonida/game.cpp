@@ -997,8 +997,8 @@ class LeonidaGame : public Game {
         nearCellX = ncx, nearCellZ = ncz;
         buildBatches(false);
         rebuildCullTree();
-        log("leonida: nearCell (%d,%d) pos=(%.1f,%.2f,%.1f) -> %u batches, %u KiB geom",
-            ncx, ncz, pos.x, pos.y, pos.z, unsigned(batches.size()), unsigned(batchBytes / 1024));
+        log("leonida: nearCell (%d,%d) pos=(%.1f,%.2f,%.1f) -> %u batches, %u KiB geom, hd meshes %u (%u tris)",
+            ncx, ncz, pos.x, pos.y, pos.z, unsigned(batches.size()), unsigned(batchBytes / 1024), statHdMeshes, statHdMeshTris);
     }
 
     void rebuildWindow(int cx, int cz) {
@@ -1021,15 +1021,63 @@ class LeonidaGame : public Game {
         rebuildCullTree();
         groundParkedVehicles();
         log("leonida: window (%d,%d) resident=%u instances (%u real meshes [%u textured], %u boxes; %u meshes, %u textures loaded), "
-            "%u archetypes -> %u batches, %u KiB geometry (16 B/v), tree=%u KiB",
+            "%u archetypes -> %u batches, %u KiB geometry (16 B/v), tree=%u KiB, hd meshes %u (%u tris)",
             cx, cz, unsigned(resident.size()), meshInstances, texturedInstances, boxInstances,
             meshesLoaded, texturesLoaded, unsigned(residentArchs.size()), unsigned(batches.size()),
-            unsigned(batchBytes / 1024), unsigned(cullTree.bytes() / 1024));
+            unsigned(batchBytes / 1024), unsigned(cullTree.bytes() / 1024), statHdMeshes, statHdMeshTris);
     }
 
     bool hasMesh(uint32_t nameHash) {
         if (!manifestRead) readMeshManifest();
         return manifestOk ? (meshManifest.count(nameHash) > 0) : (meshFor(nameHash) != nullptr);
+    }
+
+    // ---- M40 whole near-camera HD meshes (tools/mesh_export_hd.py): Rockstar LOD0/1 within a far larger budget,
+    // no dropped material parts, crease normals. Used for archetypes within one 64 m cell of the player; CPU copies
+    // not used by the current window are freed after each batch rebuild.
+    std::unordered_set<uint32_t> hdMeshManifest;
+    std::unordered_map<uint32_t, ArchMesh*> hdMeshCache;
+    std::unordered_set<uint32_t> hdMeshUsed;
+    bool hdMeshManifestRead = false;
+    unsigned statHdMeshes = 0, statHdMeshTris = 0;
+
+    void readHdMeshManifest() {
+        hdMeshManifestRead = true;
+        std::vector<uint8_t> bytes;
+        if (!readFile("meshes_hd/meshes_hd.txt", bytes)) return;
+        size_t i = 0;
+        while (i < bytes.size()) {
+            size_t e = i;
+            while (e < bytes.size() && bytes[e] != '\n' && bytes[e] != '\r') e++;
+            if (e - i >= 8 && bytes[i] != '#') {
+                char hex[9] = {};
+                memcpy(hex, &bytes[i], 8);
+                hdMeshManifest.insert(uint32_t(strtoul(hex, nullptr, 16)));
+            }
+            i = e + 1;
+        }
+        log("leonida: HD mesh manifest %u archetypes", unsigned(hdMeshManifest.size()));
+    }
+
+    const ArchMesh* hdMeshFor(uint32_t nameHash) {
+        if (!hdMeshManifestRead) readHdMeshManifest();
+        if (!hdMeshManifest.count(nameHash)) return nullptr;
+        hdMeshUsed.insert(nameHash);
+        auto it = hdMeshCache.find(nameHash);
+        if (it != hdMeshCache.end()) return it->second;
+        char path[48];
+        snprintf(path, sizeof path, "meshes_hd/%08x.e3p", unsigned(nameHash));
+        ArchMesh* m = new ArchMesh;
+        if (!loadArchMesh(path, *m)) { delete m; m = nullptr; }
+        hdMeshCache[nameHash] = m;
+        return m;
+    }
+
+    void purgeUnusedHdMeshes() {
+        for (auto it = hdMeshCache.begin(); it != hdMeshCache.end();) {
+            if (!hdMeshUsed.count(it->first)) { delete it->second; it = hdMeshCache.erase(it); }
+            else ++it;
+        }
     }
 
     const ArchMesh* meshFor(uint32_t nameHash) {
@@ -1408,6 +1456,8 @@ class LeonidaGame : public Game {
         emitTerrainBatches();
         emitSkylineBatches();
         meshInstances = boxInstances = texturedInstances = 0;
+        hdMeshUsed.clear();
+        statHdMeshes = statHdMeshTris = 0;
 
         // Spatial grid of 16 m cells already covered by real 3D architectural meshes (O(1) manifest check, zero disk I/O).
         std::unordered_set<uint64_t> coveredCells;
@@ -1456,14 +1506,21 @@ class LeonidaGame : public Game {
                                         : ((n.radius >= 2.2f) ? (cellDist <= 1) : (cellDist == 0));
 
                 if (inNearWindow) {
-                    const ArchMesh* am = meshFor(n.nameHash);
+                    const ArchMesh* hdAm = (cellDist <= 1) ? hdMeshFor(n.nameHash) : nullptr;
+                    const ArchMesh* am = hdAm ? hdAm : meshFor(n.nameHash);
+                    if (hdAm) {
+                        statHdMeshes++;
+                        statHdMeshTris += unsigned(hdAm->i.size() / 3);
+                    }
                     if (am && !am->parts.empty()) {
                         // Group by 192 m blocks so frustum culling rejects ~75% of blocks while minimizing draw count!
                         const int bx = int(floorf(n.center.x / 192.0f));
                         const int bz = int(floorf(n.center.z / 192.0f));
                         const uint64_t blockKey = (uint64_t(uint32_t(bx + 0x8000)) << 32) | uint32_t(bz + 0x8000);
                         // GTA V Xbox 360 material-LOD threshold: major facades/signs stay full .dds; minor hardware merges onto proxyPalette!
-                        const uint32_t minTexIdx = (cellDist == 0) ? 180u : ((cellDist == 1) ? 540u : 1260u);
+                        // M40: whole HD meshes in the player's own cell keep every part's real texture (no flat palette
+                        // trim/signs/window frames up close).
+                        const uint32_t minTexIdx = (hdAm && cellDist == 0) ? 0u : ((cellDist == 0) ? 180u : ((cellDist == 1) ? 540u : 1260u));
                         bool anyTex = false;
                         for (size_t pi = 0; pi < am->parts.size(); pi++) {
                             const MeshPart& mp = am->parts[pi];
@@ -1589,6 +1646,8 @@ class LeonidaGame : public Game {
             }
             i = j;
         }
+
+        purgeUnusedHdMeshes();
 
         // 1b. Shared far-LOD palette massing batch:
         std::sort(farItems.begin(), farItems.end(), [](const FarInstItem& a, const FarInstItem& b) {
@@ -2580,6 +2639,8 @@ public:
         if (batchDecl) batchDecl->Release(), batchDecl = nullptr;
         if (decl) decl->Release(), decl = nullptr;
         for (auto& kv : meshCache) delete kv.second;
+        for (auto& kv : hdMeshCache) delete kv.second;
+        hdMeshCache.clear();
         meshCache.clear();
         for (auto& kv : closePatchMeshCache) delete kv.second;
         closePatchMeshCache.clear();
