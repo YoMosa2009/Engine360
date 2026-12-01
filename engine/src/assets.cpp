@@ -162,6 +162,20 @@ IDirect3DTexture9* loadTexture(const char* relative, TextureInfo* out) {
     return tex;
 }
 
+void releaseTexture(IDirect3DTexture9* texture) {
+    if (!texture) return;
+    Assets* a = assets();
+    if (texture == a->white) return;
+    for (auto it = a->textureCache.begin(); it != a->textureCache.end();) {
+        if (it->second == texture) it = a->textureCache.erase(it);
+        else ++it;
+    }
+    auto it = a->info.find(texture);
+    if (it == a->info.end()) return;  // not ours: leave it alone
+    a->info.erase(it);
+    texture->Release();
+}
+
 bool textureInfo(IDirect3DTexture9* texture, TextureInfo& info) {
     auto it = assets()->info.find(texture);
     if (it == assets()->info.end()) return false;

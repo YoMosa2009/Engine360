@@ -33,6 +33,12 @@ constexpr float kTileSize = 512.0f;         // <GridAtlasInfo> grid step
 constexpr int kTileRadius = 1;              // 3x3 resident window
 constexpr int kTileBias = 1024;             // stableWorldTile indexes from 0; the map uses negative tiles
 constexpr unsigned kDrawBudget = 900;       // <= 900 draws/frame Xbox 360 target
+// M39 near-camera HD texture tier (GTA V-style texture streaming): batches within kHdTexRange of the camera
+// swap their <=256 px base texture for the validated 512 px textures/world_hd/<hash>.dds, loaded lazily
+// (kHdLoadsPerFrame) and LRU-evicted above kHdTexBudget bytes with a short release delay for the GPU.
+constexpr float kHdTexRange = 46.0f;
+constexpr size_t kHdTexBudget = size_t(48) << 20;
+constexpr unsigned kHdLoadsPerFrame = 4;
 constexpr unsigned kLodCount = 3;
 constexpr float kFarPlane = 900.0f;
 constexpr float kCellSize = 64.0f;          // fallback ground grid step
@@ -205,6 +211,7 @@ struct CellBatch {
     Vec4 centerScale{0, 0, 0, kDefaultUvScale};
     Vec4 halfExt{1, 1, 1, 0};
     Vec4 tint{1, 1, 1, 1};
+    uint64_t texHash = 0;  // real world texture (0 = palette/untextured); enables the M39 HD tier
 };
 
 struct CharRig {
@@ -697,6 +704,91 @@ class LeonidaGame : public Game {
         return t;
     }
 
+    // ---- M39 HD texture tier -------------------------------------------------------------------
+    struct HdTex { IDirect3DTexture9* tex = nullptr; size_t bytes = 0; unsigned lastFrame = 0; };
+    std::unordered_map<uint64_t, HdTex> hdTexCache;
+    std::unordered_map<uint64_t, uint32_t> hdManifest;  // hash -> (cutout << 31) | (w << 16) | h
+    std::vector<std::pair<unsigned, IDirect3DTexture9*>> hdPendingRelease;
+    bool hdManifestRead = false;
+    size_t hdBytes = 0;
+    unsigned hdFrame = 0, hdLoadsThisFrame = 0, statHdDraws = 0, statHdLoads = 0, statHdEvicts = 0;
+
+    void readHdManifest() {
+        hdManifestRead = true;
+        std::vector<uint8_t> bytes;
+        if (!readFile("textures/world_hd/textures_hd.txt", bytes)) return;
+        size_t i = 0;
+        while (i < bytes.size()) {
+            size_t e = i;
+            while (e < bytes.size() && bytes[e] != '\n' && bytes[e] != '\r') e++;
+            if (e > i && bytes[i] != '#') {
+                std::string line(reinterpret_cast<const char*>(&bytes[i]), e - i);
+                char hex[20] = {};
+                int cut = 0, w = 0, h = 0;
+                if (sscanf(line.c_str(), "%19s %d %d %d", hex, &cut, &w, &h) == 4 && w > 0 && h > 0)
+                    hdManifest[strtoull(hex, nullptr, 16)] =
+                        (uint32_t(cut ? 1 : 0) << 31) | (uint32_t(w & 0x7FFF) << 16) | uint32_t(h & 0xFFFF);
+            }
+            i = e + 1;
+        }
+        log("leonida: HD texture tier manifest %u textures", unsigned(hdManifest.size()));
+    }
+
+    // Returns the 512 px texture for a near batch, or nullptr (caller keeps the base texture).
+    IDirect3DTexture9* hdTexFor(uint64_t texHash) {
+        auto it = hdTexCache.find(texHash);
+        if (it != hdTexCache.end()) {
+            it->second.lastFrame = hdFrame;
+            return it->second.tex;
+        }
+        if (!hdManifestRead) readHdManifest();
+        auto mit = hdManifest.find(texHash);
+        if (mit == hdManifest.end()) {
+            hdTexCache[texHash] = HdTex{nullptr, 0, hdFrame};
+            return nullptr;
+        }
+        if (hdLoadsThisFrame >= kHdLoadsPerFrame) return nullptr;  // stream in over the next frames
+        hdLoadsThisFrame++;
+        char path[72];
+        snprintf(path, sizeof path, "textures/world_hd/%08x%08x.dds", unsigned(texHash >> 32), unsigned(texHash & 0xFFFFFFFFu));
+        IDirect3DTexture9* t = loadTexture(path);
+        // Re-requested inside the release grace period: the engine cache hands back the same object, so cancel
+        // its pending release (otherwise it would be freed while live).
+        for (size_t i = 0; i < hdPendingRelease.size(); i++)
+            if (hdPendingRelease[i].second == t) { hdPendingRelease.erase(hdPendingRelease.begin() + i); break; }
+        const uint32_t m = mit->second;
+        const size_t w = (m >> 16) & 0x7FFF, h = m & 0xFFFF;
+        const size_t bytes = t ? ((w * h * ((m >> 31) ? 8 : 4)) / 6) : 0;  // DXT5 1 B/px, DXT1 0.5 B/px, + 1/3 mips
+        hdTexCache[texHash] = HdTex{t, bytes, hdFrame};
+        hdBytes += bytes;
+        statHdLoads++;
+        return t;
+    }
+
+    void hdTexEndFrame() {
+        // Release textures evicted >= 3 frames ago (the GPU may still read last frames' bindings).
+        size_t k = 0;
+        for (size_t i = 0; i < hdPendingRelease.size(); i++) {
+            if (hdFrame - hdPendingRelease[i].first >= 3) releaseTexture(hdPendingRelease[i].second);
+            else hdPendingRelease[k++] = hdPendingRelease[i];
+        }
+        hdPendingRelease.resize(k);
+        while (hdBytes > kHdTexBudget) {
+            auto victim = hdTexCache.end();
+            for (auto it = hdTexCache.begin(); it != hdTexCache.end(); ++it)
+                if (it->second.tex && hdFrame - it->second.lastFrame >= 2 &&
+                    (victim == hdTexCache.end() || it->second.lastFrame < victim->second.lastFrame))
+                    victim = it;
+            if (victim == hdTexCache.end()) break;  // everything resident is in view: allow a temporary overshoot
+            hdPendingRelease.push_back({hdFrame, victim->second.tex});
+            hdBytes -= victim->second.bytes;
+            hdTexCache.erase(victim);
+            statHdEvicts++;
+        }
+        hdFrame++;
+        hdLoadsThisFrame = 0;
+    }
+
     unsigned meshesLoaded = 0, texturesLoaded = 0, meshInstances = 0, boxInstances = 0, texturedInstances = 0;
     float groundY = 0;
     std::vector<float> groundH;
@@ -1105,7 +1197,9 @@ class LeonidaGame : public Game {
                 }
             }
             if (cj == ci) { ++ci; continue; }
+            const size_t closeBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, 260.0f, 0, tex, {1, 1, 1, 1}, kBatchAlways, 0, 0, cut);
+            if (batches.size() > closeBefore) batches.back().texHash = th;  // M39: close ground also streams 512 px HD
             if (cut) {
                 batches.back().blended = true;
                 batches.back().tint.w = 0.05f;
@@ -1486,7 +1580,9 @@ class LeonidaGame : public Game {
                 float shade = 0.76f + 0.14f * float((uint32_t(cellKey) * 2654435761u) >> 29) / 7.0f;
                 tint = {shade, shade * 0.96f, shade * 0.90f, 1.0f};
             }
+            const size_t batchesBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchAlways, 0, 0, cutout);
+            if (batches.size() > batchesBefore && tex && texKey > 1ULL) batches.back().texHash = texKey;
             if (texKey == 0x0e5350d3d7cbb68dULL && cutout) {
                 batches.back().blended = true;
                 batches.back().tint.w = 0.0f;
@@ -2173,6 +2269,7 @@ public:
 
     void drawDistrict(Vec3 eye, const Mat4& viewProj) {
         statCandidates = statDraws = statTexDraws = statCulledDist = statInstances = statTriangles = statBudgetSkipped = 0;
+        statHdDraws = 0;
         statFarLod = statSkyDraws = 0;
         if (batches.empty()) return;
 
@@ -2239,9 +2336,16 @@ public:
                                   b.halfExt.x, b.halfExt.y, b.halfExt.z, b.halfExt.w};
             setVertexConstants(4, boxConsts, 2);
             setPixelConstants(3, &b.tint.x, 1);
-            if (b.tex != boundTex) {
-                d->SetTexture(0, b.tex);
-                boundTex = b.tex;
+            IDirect3DTexture9* drawTex = b.tex;
+            if (b.texHash) {
+                const float hdDist = length(b.center - eye) - b.radius;
+                if (hdDist < kHdTexRange) {
+                    if (IDirect3DTexture9* hd = hdTexFor(b.texHash)) { drawTex = hd; statHdDraws++; }
+                }
+            }
+            if (drawTex != boundTex) {
+                d->SetTexture(0, drawTex);
+                boundTex = drawTex;
             }
             d->SetStreamSource(0, b.vb, 0, sizeof(CompactVertex));
             d->SetIndices(b.ib);
@@ -2258,12 +2362,14 @@ public:
             d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         }
         if (boundCutout) d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+        hdTexEndFrame();
         if (frameIndex() <= 5 || frameIndex() % 15 == 0)
             log("leonida: frame %u tile %d,%d pos %.1f,%.2f,%.1f resident %u batches %u cull %u distcull %u draws %u (tex %u sky %u) "
-                "instances %u tris %u farlod %u budgetskip %u geom %u KiB",
+                "instances %u tris %u farlod %u budgetskip %u geom %u KiB hd %u draws %u KiB loads %u evicts %u",
                 unsigned(frameIndex()), tileX, tileZ, pos.x, pos.y, pos.z, unsigned(resident.size()), unsigned(batches.size()),
                 statCandidates, statCulledDist, statDraws, statTexDraws, statSkyDraws, statInstances, statTriangles,
-                statFarLod, statBudgetSkipped, unsigned(batchBytes / 1024));
+                statFarLod, statBudgetSkipped, unsigned(batchBytes / 1024), statHdDraws, unsigned(hdBytes / 1024),
+                statHdLoads, statHdEvicts);
     }
 
     void drawStyledText(const Font* f, float x, float y, const char* text, uint32_t col, float sc = 1.0f) {

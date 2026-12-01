@@ -29,6 +29,9 @@ struct TextureInfo { int width = 0, height = 0, levels = 0; D3DFORMAT format = D
 IDirect3DTexture9* loadTexture(const char* relative, TextureInfo* info = nullptr);
 IDirect3DTexture9* loadTextureFromMemory(const void* dds, size_t bytes, TextureInfo* info = nullptr);  // not cached
 bool textureInfo(IDirect3DTexture9* texture, TextureInfo& info);  // for textures made by the engine's loaders
+// Releases a texture made by loadTexture/loadTextureFromMemory now (texture streaming) and forgets its cache entry,
+// so a later loadTexture of the same path reloads it. The caller must make sure the GPU no longer reads it.
+void releaseTexture(IDirect3DTexture9* texture);
 IDirect3DTexture9* whiteTexture();  // 4x4 opaque white
 
 // ---- 2D: sprites, rectangles, lines and text in pixels, (0,0) = top-left of the screen.
