@@ -31,11 +31,11 @@ constexpr unsigned kDrawBudget = 900;     // docs/XBOX360_OPTIMIZATION_PLAN.md: 
 constexpr unsigned kLodCount = 3;
 constexpr float kFarPlane = 900.0f;
 constexpr float kCellSize = 64.0f;        // ground grid & untextured box cell size
-constexpr float kTexCellSize = 256.0f;    // textured real-mesh supercell size (merges textures across 256 m blocks)
+constexpr float kTexCellSize = 128.0f;    // textured real-mesh supercell size (merges textures across 256 m blocks)
 constexpr int kNearCellRadius = 1;        // 3x3 supercells (768 m x 768 m) keep baked near-mesh VBs resident
 constexpr float kSmallLodDist = 60.0f;    // untextured boxes at or below this lodDist batch separately
 constexpr size_t kBatchMaxVerts = 65535;  // 16-bit indices
-constexpr float kMeshLodDist = 250.0f;    // beyond this supercell distance, real meshes draw as 1 far box batch/cell
+constexpr float kMeshLodDist = 180.0f;    // beyond this supercell distance, real meshes draw as 1 far box batch/cell
 constexpr float kUvScale = 16.0f;         // SHORT2N UV range: [-16, +16] at 0.00049 UV precision
 const Vec3 kDistrictCentre{-1193.0f, 0.0f, 3.0f};
 
@@ -1131,7 +1131,7 @@ public:
         if (tileX != windowX || tileZ != windowZ) {
             rebuildWindow(tileX, tileZ);
         } else {
-            const float scOrigin = -float(kTileBias) * kTexCellSize;
+            const float scOrigin = -float(2 * kTileBias) * kTexCellSize;  // origin bias must match the +2*kTileBias previous/subtraction below (same world extent as the tile grid)
             int scx = stableWorldTile(pos.x, scOrigin, kTexCellSize, 4 * kTileBias, nearCellX + 2 * kTileBias) - 2 * kTileBias;
             int scz = stableWorldTile(pos.z, scOrigin, kTexCellSize, 4 * kTileBias, nearCellZ + 2 * kTileBias) - 2 * kTileBias;
             if (scx != nearCellX || scz != nearCellZ) rebuildNearCells(scx, scz);
