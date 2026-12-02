@@ -32,20 +32,22 @@ namespace {
 constexpr float kTileSize = 512.0f;         // <GridAtlasInfo> grid step
 constexpr int kTileRadius = 1;              // 3x3 resident window
 constexpr int kTileBias = 1024;             // stableWorldTile indexes from 0; the map uses negative tiles
-constexpr unsigned kDrawBudget = 900;       // <= 900 draws/frame Xbox 360 target
-// M39 near-camera HD texture tier (GTA V-style texture streaming): batches within kHdTexRange of the camera
-// swap their <=256 px base texture for the validated 512 px textures/world_hd/<hash>.dds, loaded lazily
-// (kHdLoadsPerFrame) and LRU-evicted above kHdTexBudget bytes with a short release delay for the GPU.
-constexpr float kHdTexRange = 46.0f;
-constexpr size_t kHdTexBudget = size_t(48) << 20;
-constexpr unsigned kHdLoadsPerFrame = 4;
+constexpr unsigned kDrawBudget = 715;       // main-pass world draw cap so total GPU draws (main+shadow+chars+fxaa) stay <= 900 with 0 skips!
+constexpr unsigned kShadowNearBudget = 64;  // tight near-cascade (+/-12.5 m, 3.6 cm/texel) shadow caster cap
+constexpr unsigned kShadowFarBudget = 32;   // mid-cascade (+/-54 m) shadow caster cap
+// M39/M41 near-camera HD texture tier (GTA V-style texture streaming): batches within kHdTexRange of the camera
+// swap their <=256 px base texture for validated 512/1024 px textures/world_hd/<hash>.dds.
+constexpr float kHdTexRange = 64.0f;
+constexpr float kHdGroundTexRange = 94.0f;
+constexpr size_t kHdTexBudget = size_t(56) << 20;
+constexpr unsigned kHdLoadsPerFrame = 16;
 constexpr unsigned kLodCount = 3;
 constexpr float kFarPlane = 900.0f;
 constexpr float kCellSize = 64.0f;          // fallback ground grid step
 constexpr float kBoxCellSize = 192.0f;      // coarse cell size for grounded fallback massing
 constexpr float kOuterFarCellSize = 256.0f; // quadrant size for outer (!inNearWindow) far proxy boxes
 constexpr float kTexCellSize = 64.0f;       // streaming step for resident near-mesh window
-constexpr int kNearCellRadius = 2;          // 5x5 64 m cells (320x320 m) resident around the player
+constexpr int kNearCellRadius = 2;          // 5x5 64 m cells (320x320 m) real 3D architectural window; SLOD skyline covers >160 m!
 constexpr int kCloseTerrainRadius = 1;      // 3x3 64 m HD/LOD terrain cells merged around the player
 constexpr float kSmallLodDist = 60.0f;      // fallback boxes at or below this lodDist batch separately
 constexpr size_t kBatchMaxVerts = 65535;    // 16-bit indices
@@ -208,11 +210,74 @@ struct CellBatch {
     BatchLodMode lodMode = kBatchAlways;
     bool cutout = false;
     bool isSkyline = false;
+    bool isGround = false;
     Vec4 centerScale{0, 0, 0, kDefaultUvScale};
     Vec4 halfExt{1, 1, 1, 0};
     Vec4 tint{1, 1, 1, 1};
-    uint64_t texHash = 0;  // real world texture (0 = palette/untextured); enables the M39 HD tier
+    uint64_t texHash = 0;  // real world texture (0 = palette/untextured); enables the M39/M41 HD tier
 };
+
+// M41 21-bone seamless skinned character rig (.e3s E3S1 format)
+struct SkinnedVertSrc {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+    uint8_t bi[4];
+    uint8_t bw[4];
+};
+struct SkinnedPart {
+    uint32_t firstIdx = 0;
+    uint32_t idxCount = 0;
+    uint32_t matKind = 0;  // 0 = cloth/general, 1 = subsurface skin, 2 = glossy eye/hair
+    IDirect3DTexture9* tex = nullptr;
+};
+struct SkinnedBone {
+    int parent = -1;
+    Vec3 bindWorld{0, 0, 0};
+    Vec3 bindLocal{0, 0, 0};
+};
+struct SkinnedRig {
+    std::vector<SkinnedBone> bones;
+    std::vector<SkinnedPart> parts;
+    std::vector<SkinnedVertSrc> srcVerts;
+    IDirect3DVertexBuffer9* dynVb = nullptr;
+    IDirect3DIndexBuffer9* ib = nullptr;
+    Vec3 boundsMin{0, 0, 0}, boundsMax{0, 1.8f, 0};
+    float restArmAdduct = 0.45f;
+    bool isFemale = false;
+    bool valid() const { return dynVb && ib && !parts.empty() && bones.size() == 21; }
+    void release() {
+        if (dynVb) dynVb->Release(), dynVb = nullptr;
+        if (ib) ib->Release(), ib = nullptr;
+    }
+};
+
+struct CharAnimState {
+    float phase = 0.0f;
+    float idleTime = 0.0f;
+    float walkW = 0.0f, runW = 0.0f, sprintW = 0.0f, airW = 0.0f;
+    float turnRate = 0.0f;
+};
+
+struct AmbientNpc {
+    int rigIdx = 0;
+    Vec3 startPos{0, 0, 0}, endPos{0, 0, 0};
+    Vec3 pos{0, 0, 0};
+    float yaw = 0.0f;
+    float speed = 1.35f;
+    float dirSign = 1.0f;
+    CharAnimState anim;
+};
+
+inline Mat4 orthoBoxLH(float halfW, float halfH, float zNear, float zFar) {
+    Mat4 r{};
+    r.m[0] = 1.0f / halfW;
+    r.m[5] = 1.0f / halfH;
+    r.m[10] = 1.0f / (zFar - zNear);
+    r.m[14] = -zNear / (zFar - zNear);
+    r.m[15] = 1.0f;
+    return r;
+}
 
 struct CharRig {
     Model* full = nullptr;
@@ -420,9 +485,14 @@ void frustumPlanes(const Mat4& vp, float planes[6][4]) {
 }  // namespace
 
 class LeonidaGame : public Game {
-    Mesh cube, shadowQuad, lodMesh[kLodCount];
+    Mesh cube, shadowQuad, fsQuad, lodMesh[kLodCount];
     CharRig chars[2];
+    SkinnedRig skinnedChars[2];
+    SkinnedRig npcRigs[6];
+    CharAnimState playerAnim{};
+    std::vector<AmbientNpc> npcs;
     int activeChar = 0; // 0 = Lucia, 1 = Jason
+    float camDistOverride = 0.0f, camTargetYOverride = 0.0f;
 
     std::vector<ParkedVehicle> vehicles;
     int activeVehicle = -1;
@@ -442,11 +512,24 @@ class LeonidaGame : public Game {
 
     IDirect3DVertexDeclaration9* decl = nullptr;
     IDirect3DVertexDeclaration9* batchDecl = nullptr;
+    IDirect3DVertexDeclaration9* fsDecl = nullptr;
     IDirect3DVertexShader9* vs = nullptr;
     IDirect3DPixelShader9* ps = nullptr;
     IDirect3DVertexShader9* batchVs = nullptr;
     IDirect3DPixelShader9* batchPs = nullptr;
     IDirect3DPixelShader9* batchCutoutPs = nullptr;
+    IDirect3DVertexShader9* shadowBatchVs = nullptr;
+    IDirect3DVertexShader9* shadowLitVs = nullptr;
+    IDirect3DPixelShader9* shadowBatchPs = nullptr;
+    IDirect3DPixelShader9* shadowCutoutPs = nullptr;
+    IDirect3DVertexShader9* skyVs = nullptr;
+    IDirect3DPixelShader9* skyPs = nullptr;
+    IDirect3DVertexShader9* fxaaVs = nullptr;
+    IDirect3DPixelShader9* fxaaPs = nullptr;
+    IDirect3DTexture9* shadowRT = nullptr;
+    IDirect3DSurface9* shadowSurf = nullptr;
+    IDirect3DTexture9* sceneRT = nullptr;
+    IDirect3DSurface9* sceneSurf = nullptr;
     IDirect3DTexture9* white = nullptr;
     Sound* jumpSound = nullptr;
 
@@ -461,12 +544,14 @@ class LeonidaGame : public Game {
     std::unordered_set<uint64_t> activeWorldTex;
     std::unordered_set<uint64_t> texManifest;
     std::unordered_set<uint64_t> cutoutTexSet;
+    std::unordered_set<uint64_t> decalTexSet;
     bool manifestRead = false, manifestOk = false;
     bool texManifestRead = false, texManifestOk = false;
 
-    // Close-range 64 m HD / LOD fallback terrain patches & cached base sheets
+    // Close-range 64 m HD / LOD fallback terrain patches & cached base sheets + 1 m exact road height grid
     std::unordered_map<uint64_t, std::vector<std::string>> closePatchFiles;
     std::unordered_map<std::string, ArchMesh*> closePatchMeshCache;
+    std::unordered_map<uint64_t, std::vector<float>> closeCellHeights;
     std::unordered_map<uint64_t, IDirect3DTexture9*> closeTexCache;
     std::unordered_set<uint64_t> closeTexManifest;
     std::unordered_set<uint64_t> closeCutoutSet;
@@ -576,6 +661,23 @@ class LeonidaGame : public Game {
         if (!readFile("textures/world/textures.txt", bytes)) return;
         texManifestOk = true;
         parseHexTexManifest(bytes, texManifest, cutoutTexSet);
+        std::vector<uint8_t> dbytes;
+        if (readFile("textures/world/decal_modes.txt", dbytes)) {
+            size_t i = 0;
+            while (i < dbytes.size()) {
+                size_t e = i;
+                while (e < dbytes.size() && dbytes[e] != '\n' && dbytes[e] != '\r') e++;
+                if (e - i >= 18 && dbytes[i] != '#') {
+                    char hex[20] = {};
+                    int mode = 0;
+                    std::string ln(reinterpret_cast<const char*>(&dbytes[i]), e - i);
+                    if (sscanf(ln.c_str(), "%19s %d", hex, &mode) == 2 && mode == 2)
+                        decalTexSet.insert(strtoull(hex, nullptr, 16));
+                }
+                i = e + 1;
+            }
+            log("leonida: loaded %u alpha-blended decal hashes", unsigned(decalTexSet.size()));
+        }
     }
 
     void readCloseTerrainManifests() {
@@ -747,7 +849,8 @@ class LeonidaGame : public Game {
             hdTexCache[texHash] = HdTex{nullptr, 0, hdFrame};
             return nullptr;
         }
-        if (hdLoadsThisFrame >= kHdLoadsPerFrame) return nullptr;  // stream in over the next frames
+        const unsigned loadCap = (hdFrame < 16) ? 64u : kHdLoadsPerFrame;
+        if (hdLoadsThisFrame >= loadCap) return nullptr;  // stream in over the next frames
         hdLoadsThisFrame++;
         char path[72];
         snprintf(path, sizeof path, "textures/world_hd/%08x%08x.dds", unsigned(texHash >> 32), unsigned(texHash & 0xFFFFFFFFu));
@@ -805,6 +908,18 @@ class LeonidaGame : public Game {
     std::unordered_map<uint64_t, std::vector<float>> terrainHeights;
 
     float groundAt(float x, float z) const {
+        // M41 (D11): sample exact 1 m rasterized height of active 64 m close_*.e3p road/sidewalk geometry first
+        // so vehicle tyres, protagonists, and NPCs sit flush on actual asphalt/curbs instead of floating on 4 m coarse terrain!
+        const int ccx = int(floorf(x / kTexCellSize)), ccz = int(floorf(z / kTexCellSize));
+        auto cit = closeCellHeights.find(solidKey(ccx, ccz));
+        if (cit != closeCellHeights.end() && cit->second.size() == 64 * 64) {
+            int lx = int(floorf(x - float(ccx) * kTexCellSize));
+            int lz = int(floorf(z - float(ccz) * kTexCellSize));
+            lx = lx < 0 ? 0 : (lx > 63 ? 63 : lx);
+            lz = lz < 0 ? 0 : (lz > 63 ? 63 : lz);
+            float ch = cit->second[size_t(lz) * 64 + size_t(lx)];
+            if (ch > -9000.0f) return ch;
+        }
         const int tx = int(floorf(x / kTileSize)), tz = int(floorf(z / kTileSize));
         auto tile = terrainHeights.find(solidKey(tx, tz));
         if (tile != terrainHeights.end()) {
@@ -1197,6 +1312,10 @@ class LeonidaGame : public Game {
                 auto it = closePatchFiles.find(ckey);
                 if (it == closePatchFiles.end()) continue;
                 bool cellLoaded = false;
+                bool needHeightGrid = (closeCellHeights.find(ckey) == closeCellHeights.end());
+                std::vector<float>* hgrid = needHeightGrid ? &closeCellHeights[ckey] : nullptr;
+                if (hgrid) hgrid->assign(64 * 64, -1e9f);
+                const float cellX0 = float(cx) * kTexCellSize, cellZ0 = float(cz) * kTexCellSize;
                 for (const std::string& fpath : it->second) {
                     const ArchMesh* m = closePatchMeshFor(fpath);
                     if (!m || m->parts.empty()) continue;
@@ -1205,8 +1324,37 @@ class LeonidaGame : public Game {
                         const MeshPart& mp = m->parts[pi];
                         IDirect3DTexture9* tex = closeTexFor(mp.texHash);
                         if (!tex) continue;
-                        bool cut = closeCutoutSet.count(mp.texHash) > 0;
+                        bool cut = (closeCutoutSet.count(mp.texHash) > 0) || (decalTexSet.count(mp.texHash) > 0);
                         closeRefs.push_back({cut, mp.texHash, tex, m, uint16_t(pi)});
+                        if (hgrid && !cut) {
+                            for (uint32_t ik = 0; ik + 2 < mp.idxCount; ik += 3) {
+                                const Vertex& a = m->v[m->i[mp.firstIdx + ik]];
+                                const Vertex& b = m->v[m->i[mp.firstIdx + ik + 1]];
+                                const Vertex& c = m->v[m->i[mp.firstIdx + ik + 2]];
+                                if (a.ny + b.ny + c.ny < 1.8f) continue;
+                                int x0 = std::max(0, int(floorf(fminf(a.px, fminf(b.px, c.px)) - cellX0)));
+                                int x1 = std::min(63, int(floorf(fmaxf(a.px, fmaxf(b.px, c.px)) - cellX0)));
+                                int z0 = std::max(0, int(floorf(fminf(a.pz, fminf(b.pz, c.pz)) - cellZ0)));
+                                int z1 = std::min(63, int(floorf(fmaxf(a.pz, fmaxf(b.pz, c.pz)) - cellZ0)));
+                                float den = (b.pz - c.pz) * (a.px - c.px) + (c.px - b.px) * (a.pz - c.pz);
+                                if (fabsf(den) < 1e-4f) continue;
+                                float invDen = 1.0f / den;
+                                for (int gz = z0; gz <= z1; ++gz) {
+                                    float pz = cellZ0 + float(gz) + 0.5f;
+                                    for (int gx = x0; gx <= x1; ++gx) {
+                                        float px = cellX0 + float(gx) + 0.5f;
+                                        float w0 = ((b.pz - c.pz) * (px - c.px) + (c.px - b.px) * (pz - c.pz)) * invDen;
+                                        float w1 = ((c.pz - a.pz) * (px - c.px) + (a.px - c.px) * (pz - c.pz)) * invDen;
+                                        float w2 = 1.0f - w0 - w1;
+                                        if (w0 >= -0.05f && w1 >= -0.05f && w2 >= -0.05f) {
+                                            float hy = w0 * a.py + w1 * b.py + w2 * c.py;
+                                            float& dst = (*hgrid)[size_t(gz) * 64 + size_t(gx)];
+                                            if (hy > dst) dst = hy;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (cellLoaded) activeCloseCells.insert(ckey);
@@ -1235,7 +1383,8 @@ class LeonidaGame : public Game {
                 if (v.size() + mp.vCount > kBatchMaxVerts) break;
                 const uint16_t base = uint16_t(v.size());
                 for (uint32_t vk = 0; vk < mp.vCount; ++vk) {
-                    const Vertex& sv = m->v[mp.vFirst + vk];
+                    Vertex sv = m->v[mp.vFirst + vk];
+                    if (cut) sv.py += 0.010f; // lift ground decals cleanly above asphalt to eliminate z-fighting
                     v.push_back(sv);
                     lo = {fminf(lo.x, sv.px), fminf(lo.y, sv.py), fminf(lo.z, sv.pz)};
                     hi = {fmaxf(hi.x, sv.px), fmaxf(hi.y, sv.py), fmaxf(hi.z, sv.pz)};
@@ -1247,10 +1396,13 @@ class LeonidaGame : public Game {
             if (cj == ci) { ++ci; continue; }
             const size_t closeBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, 260.0f, 0, tex, {1, 1, 1, 1}, kBatchAlways, 0, 0, cut);
-            if (batches.size() > closeBefore) batches.back().texHash = th;  // M39: close ground also streams 512 px HD
-            if (cut) {
-                batches.back().blended = true;
-                batches.back().tint.w = 0.05f;
+            if (batches.size() > closeBefore) {
+                batches.back().texHash = th;
+                batches.back().isGround = true;
+                if (cut) {
+                    batches.back().blended = true;
+                    batches.back().tint.w = 0.03f;
+                }
             }
             ci = cj;
         }
@@ -1351,17 +1503,16 @@ class LeonidaGame : public Game {
                     if (!m || m->parts.empty()) continue;
                     for (size_t pi = 0; pi < m->parts.size(); ++pi) {
                         const MeshPart& mp = m->parts[pi];
-                        if (mp.idxCount < 60) continue;
+                        if (mp.idxCount < 12) continue;
                         bool cut = skyCutoutSet.count(mp.texHash) > 0;
-                        // Keep full .dds textures on major skyline facades (>= 450 tris); merge minor SLOD parts onto proxyPalette!
-                        if (!cut && proxyPalette && mp.idxCount < 1350) {
+                        IDirect3DTexture9* tex = skyTexFor(mp.texHash);
+                        // Keep real .dds textures on skyline facades whenever available; fallback to proxyPalette only for tiny parts or missing tex
+                        if (tex && (cut || mp.idxCount >= 300 || !proxyPalette)) {
+                            skyRefs.push_back({quad, cut, false, mp.texHash, tex, 0u, m, uint16_t(pi)});
+                        } else if (proxyPalette) {
                             auto pit = proxySlots.find(mp.texHash);
                             unsigned slot = (pit != proxySlots.end()) ? pit->second : 0u;
                             skyRefs.push_back({quad, false, true, 1ULL, proxyPalette, slot, m, uint16_t(pi)});
-                        } else {
-                            IDirect3DTexture9* tex = skyTexFor(mp.texHash);
-                            if (!tex) continue;
-                            skyRefs.push_back({quad, cut, false, mp.texHash, tex, 0u, m, uint16_t(pi)});
                         }
                     }
                 }
@@ -1410,9 +1561,6 @@ class LeonidaGame : public Game {
                     const int tcz = int(floorf(cz / kTexCellSize));
                     if (abs(tcx - nearCellX) <= kNearCellRadius && abs(tcz - nearCellZ) <= kNearCellRadius)
                         continue;
-                    const float dx1 = fabsf(v1.px - v0.px) + fabsf(v1.py - v0.py) + fabsf(v1.pz - v0.pz);
-                    const float dx2 = fabsf(v2.px - v0.px) + fabsf(v2.py - v0.py) + fabsf(v2.pz - v0.pz);
-                    if (dx1 < 1.1f && dx2 < 1.1f) continue;
 
                     const uint16_t triOrig[3] = {i0, i1, i2};
                     uint16_t triOut[3];
@@ -1502,36 +1650,46 @@ class LeonidaGame : public Game {
                 const int tgx = int(floorf(n.center.x / kTexCellSize));
                 const int tgz = int(floorf(n.center.z / kTexCellSize));
                 const int cellDist = std::max(abs(tgx - nearCellX), abs(tgz - nearCellZ));
-                const bool inNearWindow = (n.radius >= 20.0f) ? (cellDist <= kNearCellRadius)
-                                        : ((n.radius >= 2.2f) ? (cellDist <= 1) : (cellDist == 0));
+                const float dxP = n.center.x - pos.x, dzP = n.center.z - pos.z;
+                const float dist2dSq = dxP * dxP + dzP * dzP;
+                // M41b Xbox 360 budget-safe 3D hierarchy (~70-85 MiB geom, <= 860 total GPU draws, 0 skips):
+                // - All buildings >= 14 m render real 3D .e3p meshes out to 192 m (cellDist <= 2), seamlessly handing off to textured SLOD skyline (zero grey AABB boxes!)
+                // - Medium houses/walls/fences render real 3D .e3p out to 128 m (cellDist <= 1); small props within 64 m (cellDist == 0).
+                const bool inNearWindow = (n.radius >= 14.0f) ? (cellDist <= kNearCellRadius)
+                                        : ((n.radius >= 2.0f) ? (cellDist <= 1) : (cellDist == 0));
 
                 if (inNearWindow) {
-                    const ArchMesh* hdAm = (cellDist <= 1) ? hdMeshFor(n.nameHash) : nullptr;
+                    const ArchMesh* hdAm = (cellDist == 0) ? hdMeshFor(n.nameHash) : nullptr;
                     const ArchMesh* am = hdAm ? hdAm : meshFor(n.nameHash);
                     if (hdAm) {
                         statHdMeshes++;
                         statHdMeshTris += unsigned(hdAm->i.size() / 3);
                     }
                     if (am && !am->parts.empty()) {
-                        // Group by 192 m blocks so frustum culling rejects ~75% of blocks while minimizing draw count!
-                        const int bx = int(floorf(n.center.x / 192.0f));
-                        const int bz = int(floorf(n.center.z / 192.0f));
-                        const uint64_t blockKey = (uint64_t(uint32_t(bx + 0x8000)) << 32) | uint32_t(bz + 0x8000);
-                        // GTA V Xbox 360 material-LOD threshold: major facades/signs stay full .dds; minor hardware merges onto proxyPalette!
-                        // M40: whole HD meshes in the player's own cell keep every part's real texture (no flat palette
-                        // trim/signs/window frames up close).
-                        const uint32_t minTexIdx = (hdAm && cellDist == 0) ? 0u : ((cellDist == 0) ? 180u : ((cellDist == 1) ? 540u : 1260u));
+                        uint64_t blockKey = 0;
+                        if (cellDist == 0) {
+                            const int bx = int(floorf(n.center.x / 128.0f));
+                            const int bz = int(floorf(n.center.z / 128.0f));
+                            blockKey = (1ULL << 60) | (uint64_t(uint32_t(bx + 0x8000)) << 32) | uint32_t(bz + 0x8000);
+                        } else {
+                            const uint32_t qx = (tgx >= nearCellX) ? 1u : 0u;
+                            const uint32_t qz = (tgz >= nearCellZ) ? 1u : 0u;
+                            blockKey = (2ULL << 60) | (uint64_t(qx) << 1) | uint64_t(qz);
+                        }
+                        // Keep 100% real .dds textures on close fences/signs/windows/facades (< 52 m: minTexIdx=12);
+                        // merge minor distant hardware onto proxyPalette so total GPU draws stay <= 860 with 0 skips!
+                        const uint32_t minTexIdx = (dist2dSq <= 52.0f * 52.0f) ? 12u : ((cellDist <= 1) ? 450u : 1200u);
                         bool anyTex = false;
                         for (size_t pi = 0; pi < am->parts.size(); pi++) {
                             const MeshPart& mp = am->parts[pi];
-                            const bool cut = mp.texHash && cutoutTexSet.count(mp.texHash) > 0;
-                            if (!cut && proxyPalette && mp.idxCount < minTexIdx && !(n.radius >= 14.0f && cellDist == 0 && mp.idxCount >= 90u)) {
+                            const bool cut = mp.texHash && (cutoutTexSet.count(mp.texHash) > 0 || decalTexSet.count(mp.texHash) > 0);
+                            IDirect3DTexture9* tex = mp.texHash ? worldTexFor(mp.texHash) : nullptr;
+                            if (!cut && proxyPalette && (!tex || mp.idxCount < minTexIdx)) {
                                 auto pit = proxySlots.find(mp.texHash);
                                 unsigned pslot = (pit != proxySlots.end()) ? pit->second : 0u;
                                 meshItems.push_back({blockKey, 1ULL, id, uint16_t(pi), false, true, pslot, am, proxyPalette});
                                 if (mp.texHash) anyTex = true;
                             } else {
-                                IDirect3DTexture9* tex = mp.texHash ? worldTexFor(mp.texHash) : nullptr;
                                 if (tex) anyTex = true;
                                 uint64_t texKey = tex ? mp.texHash : 0ULL;
                                 meshItems.push_back({blockKey, texKey, id, uint16_t(pi), tex && cut, false, 0u, am, tex});
@@ -1540,42 +1698,9 @@ class LeonidaGame : public Game {
                         meshInstances++;
                         if (anyTex) texturedInstances++;
                     }
-                } else {
-                    // Outside the 5x5 near window: zero .e3p disk reads! Use pre-indexed major_tex.bin for exact palette color!
-                    uint64_t mth = 0;
-                    auto mit = archMajorTex.find(n.nameHash);
-                    if (mit != archMajorTex.end()) mth = mit->second;
-                    meshInstances++;
-                    if (mth) texturedInstances++;
-                    if (n.radius >= 5.5f) {
-                        unsigned slot = 0;
-                        if (mth) {
-                            auto color = proxySlots.find(mth);
-                            if (color != proxySlots.end()) slot = color->second;
-                        }
-                        const int qx = int(floorf(n.center.x / kOuterFarCellSize));
-                        const int qz = int(floorf(n.center.z / kOuterFarCellSize));
-                        const uint64_t outerKey = (1ULL << 62) |
-                                                  (uint64_t(uint32_t(qx + 0x8000)) << 32) |
-                                                  (uint64_t(uint32_t(qz + 0x8000)) << 2) |
-                                                  uint64_t(n.lodDist > 110.0f ? 1u : 0u);
-                        const float qCx = (float(qx) + 0.5f) * kOuterFarCellSize;
-                        const float qCz = (float(qz) + 0.5f) * kOuterFarCellSize;
-                        farItems.push_back({slot, outerKey, id, qCx, qCz, 0.0f});
-                    }
                 }
-            } else {
-                const float gY = groundAt(n.center.x, n.center.z);
-                const int cx = int(floorf(n.center.x / 16.0f)), cz = int(floorf(n.center.z / 16.0f));
-                if (n.radius >= 3.5f && n.radius <= 20.0f && (n.baseY - gY) <= 3.0f &&
-                    !coveredCells.count(solidKey(cx, cz))) {
-                    const uint32_t gx = uint32_t(int(floorf(n.center.x / kBoxCellSize)) + 0x8000);
-                    const uint32_t gz = uint32_t(int(floorf(n.center.z / kBoxCellSize)) + 0x8000);
-                    const uint64_t cls = n.lodDist > kSmallLodDist ? 1 : 0;
-                    boxOrder.push_back({(uint64_t(gx) << 33) | (uint64_t(gz) << 1) | cls, id});
-                    boxInstances++;
-                    if (rebuildSolids) addSolid(n.world);
-                }
+                // Distant buildings outside kNearCellRadius are already covered by real Rockstar SLOD skyline meshes (emitSkylineBatches);
+                // never emit 6-quad AABB cubes over them!
             }
         }
 
@@ -1616,11 +1741,12 @@ class LeonidaGame : public Game {
                 const float palU = (float(pslot % paletteWidth) + 0.5f) / float(paletteWidth);
                 const float palV = (float(pslot / paletteWidth) + 0.5f) / float(paletteWidth);
                 const uint16_t base = uint16_t(v.size());
+                const bool isDecal = cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL);
                 for (uint32_t vk = 0; vk < mp.vCount; vk++) {
                     const Vertex& c = am->v[mp.vFirst + vk];
                     Vec3 p = transformPoint({c.px, c.py, c.pz}, n.meshWorld);
                     Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.meshWorld));
-                    if (cutout) p = p + nn * 0.003f; // prevent co-planar architectural decal z-fighting
+                    if (cutout) p = p + nn * (isDecal ? 0.008f : 0.003f); // prevent co-planar architectural decal z-fighting
                     v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, usePal ? palU : c.u, usePal ? palV : c.v});
                     lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
                     hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
@@ -1639,10 +1765,12 @@ class LeonidaGame : public Game {
             }
             const size_t batchesBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchAlways, 0, 0, cutout);
-            if (batches.size() > batchesBefore && tex && texKey > 1ULL) batches.back().texHash = texKey;
-            if (texKey == 0x0e5350d3d7cbb68dULL && cutout) {
-                batches.back().blended = true;
-                batches.back().tint.w = 0.0f;
+            if (batches.size() > batchesBefore) {
+                if (tex && texKey > 1ULL) batches.back().texHash = texKey;
+                if (cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL)) {
+                    batches.back().blended = true;
+                    batches.back().tint.w = 0.03f;
+                }
             }
             i = j;
         }
@@ -1854,6 +1982,212 @@ class LeonidaGame : public Game {
         }
     }
 
+    unsigned statShadowDraws = 0, statTotalGpuDraws = 0;
+
+    static inline uint16_t rdU16(const uint8_t* p) {
+        uint16_t v;
+        memcpy(&v, p, 2);
+        return kSwapBytes ? uint16_t((v >> 8) | (v << 8)) : v;
+    }
+
+    bool loadSkinnedRig(SkinnedRig& rig, const char* relPath, bool isFemale) {
+        rig.isFemale = isFemale;
+        std::vector<uint8_t> bytes;
+        if (!readFile(relPath, bytes) || bytes.size() < 48) return false;
+        const uint8_t* b = bytes.data();
+        if (memcmp(b, "E3S1", 4) != 0) return false;
+        const uint32_t nBones = rdU32(b + 4);
+        const uint32_t nParts = rdU32(b + 8);
+        const uint32_t nVerts = rdU32(b + 12);
+        const uint32_t nIdx   = rdU32(b + 16);
+        if (nBones != 21 || nParts == 0 || nVerts == 0 || nVerts > 65535 || nIdx < 3) return false;
+        const size_t need = 48 + size_t(nBones) * 20 + size_t(nParts) * 80 + size_t(nVerts) * 40 + size_t(nIdx) * 2;
+        if (bytes.size() < need) return false;
+
+        rig.boundsMin = {rdF32(b + 20), rdF32(b + 24), rdF32(b + 28)};
+        rig.boundsMax = {rdF32(b + 32), rdF32(b + 36), rdF32(b + 40)};
+        float hdrAdduct = rdF32(b + 44);
+        rig.restArmAdduct = (isfinite(hdrAdduct) && hdrAdduct > 0.01f && hdrAdduct < 1.2f) ? hdrAdduct : (isFemale ? 0.44f : 0.46f);
+
+        size_t off = 48;
+        rig.bones.resize(nBones);
+        for (uint32_t bi = 0; bi < nBones; ++bi, off += 20) {
+            rig.bones[bi].parent = rdI32(b + off);
+            rig.bones[bi].bindWorld = {rdF32(b + off + 4), rdF32(b + off + 8), rdF32(b + off + 12)};
+        }
+        for (uint32_t bi = 0; bi < nBones; ++bi) {
+            int par = rig.bones[bi].parent;
+            rig.bones[bi].bindLocal = (par >= 0 && par < int(nBones))
+                                          ? (rig.bones[bi].bindWorld - rig.bones[size_t(par)].bindWorld)
+                                          : rig.bones[bi].bindWorld;
+        }
+
+        rig.parts.resize(nParts);
+        for (uint32_t pi = 0; pi < nParts; ++pi, off += 80) {
+            rig.parts[pi].firstIdx = rdU32(b + off);
+            rig.parts[pi].idxCount = rdU32(b + off + 4);
+            rig.parts[pi].matKind  = rdU32(b + off + 8);
+            char tpath[65] = {};
+            memcpy(tpath, b + off + 16, 64);
+            rig.parts[pi].tex = tpath[0] ? loadTexture(tpath) : white;
+        }
+
+        rig.srcVerts.resize(nVerts);
+        for (uint32_t vi = 0; vi < nVerts; ++vi, off += 40) {
+            SkinnedVertSrc& sv = rig.srcVerts[vi];
+            sv.px = rdF32(b + off + 0);  sv.py = rdF32(b + off + 4);  sv.pz = rdF32(b + off + 8);
+            sv.nx = rdF32(b + off + 12); sv.ny = rdF32(b + off + 16); sv.nz = rdF32(b + off + 20);
+            sv.u  = rdF32(b + off + 24); sv.v  = rdF32(b + off + 28);
+            memcpy(sv.bi, b + off + 32, 4);
+            memcpy(sv.bw, b + off + 36, 4);
+        }
+
+        std::vector<uint16_t> idxCpu(nIdx);
+        for (uint32_t ii = 0; ii < nIdx; ++ii) idxCpu[ii] = rdU16(b + off + ii * 2);
+
+        if (FAILED(device()->CreateVertexBuffer(nVerts * sizeof(ModelVertex), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                0, D3DPOOL_DEFAULT, &rig.dynVb, nullptr)))
+            return false;
+        rig.ib = createIndexBuffer(idxCpu.data(), nIdx);
+        if (!rig.ib) return false;
+        log("leonida: loaded skinned rig %s (%u verts, %u tris, %u parts)", relPath, nVerts, nIdx / 3, nParts);
+        return true;
+    }
+
+    static void stepCharAnim(CharAnimState& a, float speed, bool grounded, float dt) {
+        a.idleTime += dt;
+        const float tWalk   = (grounded && speed > 0.18f && speed <= 4.2f) ? clampf(speed / 1.6f, 0.35f, 1.0f) : 0.0f;
+        const float tRun    = (grounded && speed > 3.2f && speed <= 11.5f) ? clampf((speed - 2.5f) / 4.5f, 0.0f, 1.0f) : 0.0f;
+        const float tSprint = (grounded && speed > 9.5f) ? clampf((speed - 9.5f) / 6.0f, 0.0f, 1.0f) : 0.0f;
+        const float tAir    = grounded ? 0.0f : 1.0f;
+        const float rate    = clampf(dt * 8.5f, 0.0f, 1.0f);
+        a.walkW   = lerpf(a.walkW,   tWalk * (1.0f - tRun), rate);
+        a.runW    = lerpf(a.runW,    tRun * (1.0f - tSprint), rate);
+        a.sprintW = lerpf(a.sprintW, tSprint, rate);
+        a.airW    = lerpf(a.airW,    tAir, clampf(dt * 12.0f, 0.0f, 1.0f));
+        if (speed > 0.18f && grounded) {
+            // Realistic biomechanical cadence (rad/s): ~5.2 walk -> ~8.8 run -> ~12.2 sprint
+            const float freq = (speed < 4.0f) ? (3.4f + speed * 0.85f) : (6.6f + fminf(speed - 4.0f, 12.0f) * 0.46f);
+            a.phase += freq * dt;
+            if (a.phase > 628.3185f) a.phase -= 628.3185f;
+        }
+    }
+
+    void skinCharacterToVB(SkinnedRig& rig, const CharAnimState& a) {
+        if (!rig.valid()) return;
+        const float wWalk = a.walkW, wRun = a.runW, wSprint = a.sprintW, wAir = a.airW;
+        const float loco = clampf(wWalk + wRun + wSprint, 0.0f, 1.0f);
+        const float idle = clampf(1.0f - loco - wAir, 0.0f, 1.0f);
+        const float ph = a.phase;
+        const float s1 = sinf(ph), c1 = cosf(ph), c2 = cosf(ph * 2.0f), s2 = sinf(ph * 2.0f);
+        const float fem = rig.isFemale ? 1.0f : 0.0f;
+
+        Mat4 localRot[21];
+        for (int b = 0; b < 21; ++b) localRot[b] = Mat4::identity();
+        Vec3 pelvisShift{0, 0, 0};
+
+        // 1. Pelvis bounce, hip sway, & counter-rotation
+        const float bounceAmp = wWalk * 0.018f + wRun * 0.038f + wSprint * 0.048f;
+        pelvisShift.y = -bounceAmp * (0.5f - 0.5f * c2) + idle * 0.004f * sinf(a.idleTime * 2.1f);
+        pelvisShift.x = (wWalk * (0.016f + 0.010f * fem) + wRun * 0.012f) * c1 + idle * (0.008f * fem);
+        const float hipRoll = (wWalk * (0.045f + 0.035f * fem) + wRun * 0.040f + wSprint * 0.045f) * s1;
+        const float hipYaw  = (wWalk * 0.085f + wRun * 0.13f + wSprint * 0.17f) * s1 + idle * 0.04f * sinf(a.idleTime * 0.65f);
+        localRot[1] = rotationZ(hipRoll) * rotationY(hipYaw);
+
+        // 2. Spine forward athletic lean + counter-twist + idle breathing
+        const float lean = -(wWalk * 0.045f + wRun * 0.15f + wSprint * 0.25f + wAir * 0.10f);
+        const float twist = -hipYaw * 0.55f;
+        const float breath = idle * 0.016f * sinf(a.idleTime * 2.1f);
+        localRot[2] = rotationX(lean * 0.35f) * rotationY(twist * 0.45f) * rotationZ(-hipRoll * 0.5f);
+        localRot[3] = rotationX(lean * 0.35f + breath) * rotationY(twist * 0.55f);
+        localRot[4] = rotationX(lean * 0.30f + breath) * rotationY(twist * 0.50f);
+
+        // 3. Stabilized Neck & Head gaze + subtle natural idle glance
+        const float headLookY = idle * 0.09f * sinf(a.idleTime * 0.52f) - twist * 0.45f;
+        const float headPitch = -lean * 0.68f + idle * 0.025f * cosf(a.idleTime * 0.85f) + bounceAmp * 0.6f * s2;
+        localRot[5] = rotationX(headPitch * 0.45f) * rotationY(headLookY * 0.45f);
+        localRot[6] = rotationX(headPitch * 0.55f) * rotationY(headLookY * 0.55f);
+
+        // 4. Clavicles, UpperArms (exact per-mesh bind-pose arm slope -> natural relaxed hang without shoulder/ribcage crunch!), Forearms
+        const float baseAdduct = rig.restArmAdduct * (1.0f - 0.30f * wAir) - (wRun * 0.06f + wSprint * 0.10f);
+        const float armSwingAmp = wWalk * 0.30f + wRun * 0.64f + wSprint * 0.90f;
+        const float lArmSwing = -s1 * armSwingAmp + wAir * 0.42f + idle * 0.020f * sinf(a.idleTime * 1.4f);
+        const float rArmSwing =  s1 * armSwingAmp + wAir * 0.42f - idle * 0.020f * sinf(a.idleTime * 1.4f);
+        localRot[7]  = rotationZ(0.03f) * rotationY(-s1 * 0.04f * loco);
+        localRot[11] = rotationZ(-0.03f) * rotationY(-s1 * 0.04f * loco);
+        localRot[8]  = rotationZ(baseAdduct)  * rotationX(lArmSwing);
+        localRot[12] = rotationZ(-baseAdduct) * rotationX(rArmSwing);
+
+        // Elbows bend forward (+X rotation in LH Y-up for hanging arm!) deeper on forward swing & during run/sprint
+        const float elbowBase = idle * 0.14f + wWalk * 0.26f + wRun * 0.85f + wSprint * 1.15f + wAir * 0.62f;
+        const float lElbow = elbowBase + fmaxf(0.0f, lArmSwing) * 0.42f;
+        const float rElbow = elbowBase + fmaxf(0.0f, rArmSwing) * 0.42f;
+        localRot[9]  = rotationX(lElbow);
+        localRot[13] = rotationX(rElbow);
+        localRot[10] = rotationX(0.06f * loco);
+        localRot[14] = rotationX(0.06f * loco);
+
+        // 5. Thighs, Calves (real knee bend -X during swing recovery!), and Feet (heel-strike / toe-off!)
+        const float thighAmp = wWalk * 0.42f + wRun * 0.70f + wSprint * 0.92f;
+        const float kneeAmp  = wWalk * 0.66f + wRun * 1.20f + wSprint * 1.48f;
+        float lThigh = s1 * thighAmp + wAir * 0.50f;
+        float rThigh = -s1 * thighAmp - wAir * 0.20f;
+        float lKnee  = -fmaxf(0.0f, c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.75f;
+        float rKnee  = -fmaxf(0.0f, -c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.42f;
+        float lAnkle = -0.35f * lKnee + (s1 > 0.2f ? 0.14f * loco : -0.10f * loco);
+        float rAnkle = -0.35f * rKnee + (-s1 > 0.2f ? 0.14f * loco : -0.10f * loco);
+
+        // Keep natural straight leg alignment (0.015 rad, zero knock-kneed X-pinching or hip flares!)
+        const float thighAdduct = 0.015f * (1.0f - 0.5f * wSprint);
+        localRot[15] = rotationZ(thighAdduct - hipRoll * 0.5f) * rotationX(lThigh);
+        localRot[16] = rotationX(lKnee);
+        localRot[17] = rotationZ(-thighAdduct * 0.85f) * rotationX(lAnkle);
+        localRot[18] = rotationZ(-thighAdduct - hipRoll * 0.5f) * rotationX(rThigh);
+        localRot[19] = rotationX(rKnee);
+        localRot[20] = rotationZ(thighAdduct * 0.85f) * rotationX(rAnkle);
+
+        // Forward kinematics along topological parent chain (parent < bi) -> M_skin[bi] = T(-bindWorld[bi]) * worldPose[bi]
+        Mat4 worldPose[21];
+        Mat4 skinMat[21];
+        for (int bi = 0; bi < 21; ++bi) {
+            const int par = rig.bones[size_t(bi)].parent;
+            Vec3 locT = rig.bones[size_t(bi)].bindLocal;
+            if (bi == 1) locT = locT + pelvisShift;
+            Mat4 localM = localRot[bi] * translation(locT);
+            worldPose[bi] = (par >= 0) ? (localM * worldPose[par]) : localM;
+            const Vec3 bw = rig.bones[size_t(bi)].bindWorld;
+            skinMat[bi] = translation({-bw.x, -bw.y, -bw.z}) * worldPose[bi];
+        }
+
+        // Fast 4-bone linear blend skinning into D3DUSAGE_DYNAMIC VB (zero GPU stalls via Xenos g_renamePool!)
+        void* rawOut = nullptr;
+        const size_t nV = rig.srcVerts.size();
+        if (FAILED(rig.dynVb->Lock(0, unsigned(nV * sizeof(ModelVertex)), &rawOut, D3DLOCK_DISCARD)) || !rawOut) return;
+        ModelVertex* dst = static_cast<ModelVertex*>(rawOut);
+        const SkinnedVertSrc* src = rig.srcVerts.data();
+        const float inv255 = 1.0f / 255.0f;
+
+        for (size_t vi = 0; vi < nV; ++vi) {
+            const SkinnedVertSrc& sv = src[vi];
+            float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+            float onx = 0.0f, ony = 0.0f, onz = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t wu = sv.bw[k];
+                if (!wu) continue;
+                const float w = float(wu) * inv255;
+                const float* m = skinMat[sv.bi[k] < 21 ? sv.bi[k] : 0].m;
+                ox  += w * (sv.px * m[0] + sv.py * m[4] + sv.pz * m[8]  + m[12]);
+                oy  += w * (sv.px * m[1] + sv.py * m[5] + sv.pz * m[9]  + m[13]);
+                oz  += w * (sv.px * m[2] + sv.py * m[6] + sv.pz * m[10] + m[14]);
+                onx += w * (sv.nx * m[0] + sv.ny * m[4] + sv.nz * m[8]);
+                ony += w * (sv.nx * m[1] + sv.ny * m[5] + sv.nz * m[9]);
+                onz += w * (sv.nx * m[2] + sv.ny * m[6] + sv.nz * m[10]);
+            }
+            dst[vi] = {ox, oy, oz, onx, ony, onz, sv.u, sv.v};
+        }
+        rig.dynVb->Unlock();
+    }
+
     void loadCharRig(int idx, const char* prefix) {
         CharRig& r = chars[idx];
         char p[96];
@@ -1926,8 +2260,19 @@ public:
         {
             std::vector<Vertex> sv;
             std::vector<uint16_t> si;
-            addQuad(sv, si, {0.0f, 0.038f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.5f}, {0.0f, 1.0f, 0.0f}, 1.0f);
+            addQuad(sv, si, {0.0f, 0.025f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.5f}, {0.0f, 1.0f, 0.0f}, 1.0f);
             shadowQuad.create(sv, si);
+        }
+        {
+            // Fullscreen clip-space quad: (-1,+1)->(0,0) top-left, (+1,-1)->(1,1) bottom-right
+            std::vector<Vertex> fv = {
+                {-1.0f, +1.0f, 0.0f, 0, 0, 1, 0.0f, 0.0f},
+                {+1.0f, +1.0f, 0.0f, 0, 0, 1, 1.0f, 0.0f},
+                {+1.0f, -1.0f, 0.0f, 0, 0, 1, 1.0f, 1.0f},
+                {-1.0f, -1.0f, 0.0f, 0, 0, 1, 0.0f, 1.0f},
+            };
+            std::vector<uint16_t> fi = {0, 1, 2, 0, 2, 3};
+            fsQuad.create(fv, fi);
         }
 
         for (unsigned lod = 0; lod < kLodCount; lod++) {
@@ -1946,6 +2291,12 @@ public:
             D3DDECL_END()};
         device()->CreateVertexDeclaration(elements, &decl);
 
+        D3DVERTEXELEMENT9 fsElements[] = {
+            {0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
+            {0, 24, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+            D3DDECL_END()};
+        device()->CreateVertexDeclaration(fsElements, &fsDecl);
+
         D3DVERTEXELEMENT9 batchElements[] = {
             {0, 0, D3DDECLTYPE_SHORT4N, 0, D3DDECLUSAGE_POSITION, 0},
             {0, 8, D3DDECLTYPE_UBYTE4N, 0, D3DDECLUSAGE_NORMAL, 0},
@@ -1958,8 +2309,37 @@ public:
         batchVs = vertexShader("batch");
         batchPs = pixelShader("batch");
         batchCutoutPs = pixelShader("batch_cutout");
-        if (!decl || !batchDecl || !vs || !ps || !batchVs || !batchPs || !batchCutoutPs) return false;
+        shadowBatchVs = vertexShader("shadow_batch");
+        shadowLitVs   = vertexShader("shadow_lit");
+        shadowBatchPs = pixelShader("shadow_batch");
+        shadowCutoutPs = pixelShader("shadow_cutout");
+        skyVs = vertexShader("sky");
+        skyPs = pixelShader("sky");
+        fxaaVs = vertexShader("fxaa");
+        fxaaPs = pixelShader("fxaa");
+        if (!decl || !fsDecl || !batchDecl || !vs || !ps || !batchVs || !batchPs || !batchCutoutPs ||
+            !shadowBatchVs || !shadowLitVs || !shadowBatchPs || !shadowCutoutPs || !skyVs || !skyPs || !fxaaVs || !fxaaPs)
+            return false;
 
+        // Allocate 1280x720 RGBA8 shadow atlas (two 640x720 cascades, fits inside Xenos 720p eDRAM tile budget!) & FXAA scene RT
+        if (SUCCEEDED(device()->CreateTexture(1280, 720, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &shadowRT, nullptr)) && shadowRT)
+            shadowRT->GetSurfaceLevel(0, &shadowSurf);
+        if (SUCCEEDED(device()->CreateTexture(1280, 720, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &sceneRT, nullptr)) && sceneRT)
+            sceneRT->GetSurfaceLevel(0, &sceneSurf);
+
+        uint32_t one[16];
+        for (uint32_t& t : one) t = 0xFFFFFFFFu;
+        white = createTexture(4, 4, one);
+
+        // Load real 21-bone skinned Lucia, Jason, and 6 varied Vice City NPCs (keeping legacy .e3m as fallback)
+        loadSkinnedRig(skinnedChars[0], "models/characters/lucia.e3s", true);
+        loadSkinnedRig(skinnedChars[1], "models/characters/jason.e3s", false);
+        const char* npcPaths[6] = {
+            "models/characters/npc_f0.e3s", "models/characters/npc_m0.e3s",
+            "models/characters/npc_f1.e3s", "models/characters/npc_m1.e3s",
+            "models/characters/npc_f2.e3s", "models/characters/npc_m2.e3s",
+        };
+        for (int ni = 0; ni < 6; ++ni) loadSkinnedRig(npcRigs[ni], npcPaths[ni], (ni % 2) == 0);
         loadCharRig(0, "lucia");
         loadCharRig(1, "jason");
         const char* playerName = getenv("E360_PLAYER");
@@ -1986,9 +2366,34 @@ public:
         vehicles.push_back({"COQUETTE", mBanshee, {-1399.5f, 4.0f, -389.5f}, 2.35f, 0.0f, 0.0f, rgba(65, 175, 255)});
         vehicles.push_back({"VCPD STANIER", mPolice, {-1062.5f, 3.0f, 198.5f}, -0.45f, 0.0f, 0.0f, rgba(235, 240, 255)});
 
-        uint32_t one[16];
-        for (uint32_t& t : one) t = 0xFFFFFFFFu;
-        white = createTexture(4, 4, one);
+        // Spawn 8 ambient Vice City pedestrians strolling along sidewalks near Patio, Street, & Block!
+        auto addNpc = [&](int rIdx, Vec3 a, Vec3 b, float spd, float ph0) {
+            AmbientNpc npc{};
+            npc.rigIdx = rIdx;
+            npc.startPos = a;
+            npc.endPos = b;
+            npc.pos = a;
+            Vec3 d = b - a;
+            npc.yaw = atan2f(-d.x, -d.z);
+            npc.speed = spd;
+            npc.anim.phase = ph0;
+            npc.anim.walkW = 1.0f;
+            npcs.push_back(npc);
+        };
+        if (!getenv("E360_NO_NPCS")) {
+            // Patio / Ocean Promenade sidewalks
+            addNpc(0, {-1114.2f, 3.0f, -96.5f}, {-1114.2f, 3.0f, -118.0f}, 1.32f, 0.4f);
+            addNpc(1, {-1122.4f, 3.0f, -112.0f}, {-1122.4f, 3.0f, -92.0f}, 1.42f, 2.1f);
+            // Washington Beach Street sidewalks
+            addNpc(2, {-1079.5f, 3.0f, -52.2f}, {-1098.0f, 3.0f, -52.2f}, 1.38f, 1.1f);
+            addNpc(3, {-1094.0f, 3.0f, -41.6f}, {-1076.0f, 3.0f, -41.6f}, 1.48f, 3.7f);
+            addNpc(4, {-1064.5f, 3.0f, -60.0f}, {-1064.5f, 3.0f, -22.0f}, 1.30f, 4.9f);
+            // Vice Port Block sidewalks
+            addNpc(5, {-1396.5f, 4.0f, -376.0f}, {-1382.0f, 4.0f, -364.0f}, 1.36f, 0.8f);
+            addNpc(0, {-1410.0f, 4.0f, -370.0f}, {-1394.0f, 4.0f, -356.0f}, 1.44f, 2.6f);
+            addNpc(3, {-1065.0f, 3.0f, -10.0f},  {-1065.0f, 3.0f, +38.0f},  1.40f, 1.9f);
+        }
+
         loadProxyPalette();
 
         std::vector<int16_t> pcm(48000 / 6);
@@ -2005,6 +2410,12 @@ public:
                 yaw = syaw;
             }
         }
+        if (const char* fy = getenv("E360_CHAR_YAW")) {
+            sscanf(fy, "%f", &yaw);
+        }
+        if (const char* cm = getenv("E360_CAM")) {
+            sscanf(cm, "%f,%f", &camDistOverride, &camTargetYOverride);
+        }
         if (const char* wk = getenv("E360_WALK")) {
             float wx = 0.0f, wz = 0.0f, wspd = 60.0f;
             if (sscanf(wk, "%f,%f,%f", &wx, &wz, &wspd) >= 2) {
@@ -2013,6 +2424,7 @@ public:
                     autoWalkVel = normalize(wd) * wspd;
                     hasAutoWalk = true;
                     animPhase = 0.9f;
+                    playerAnim.phase = 0.9f;
                 }
             }
         }
@@ -2024,6 +2436,7 @@ public:
         rebuildWindow(tileX, tileZ);
         pos.y = groundAt(pos.x, pos.z) + kPlayerHalfH;
         groundParkedVehicles();
+        for (AmbientNpc& npc : npcs) npc.pos.y = groundAt(npc.pos.x, npc.pos.z);
         if (autoDriveReq && !vehicles.empty() && vehicles[0].model) {
             vehicles[0].pos = {pos.x, groundAt(pos.x, pos.z), pos.z};
             activeVehicle = 0;
@@ -2041,7 +2454,7 @@ public:
         if (p.hit(Y)) toggleVehicle();
 
         camYaw += p.rx * 2.5f * dt;
-        camPitch = clampf(camPitch - p.ry * 1.5f * dt, 0.1f, 1.3f);
+        camPitch = clampf(camPitch - p.ry * 1.5f * dt, -0.45f, 1.35f);
         idleTime += dt;
 
         if (activeVehicle >= 0) {
@@ -2081,7 +2494,7 @@ public:
             Vec3 prevPos = pos;
             Vec3 fwd{-sinf(camYaw), 0, -cosf(camYaw)}, right{-fwd.z, 0, fwd.x};
             Vec3 move = fwd * p.ly + right * p.lx;
-            float speed = p.held(RB) ? 90.0f : 18.0f;
+            float speed = p.held(RB) ? 14.0f : 5.4f;
             if (hasAutoWalk && length(move) <= 0.05f) {
                 pos += autoWalkVel * dt;
                 yaw = atan2f(-autoWalkVel.x, -autoWalkVel.z);
@@ -2107,6 +2520,26 @@ public:
                 moveSpeed = sqrtf(dx * dx + dz * dz) / dt;
             }
             if (moveSpeed > 0.25f) animPhase += fminf(moveSpeed, 16.0f) * dt * 0.72f;
+            stepCharAnim(playerAnim, moveSpeed, isGrounded, dt);
+        }
+
+        // Step ambient sidewalk NPCs
+        for (AmbientNpc& npc : npcs) {
+            Vec3 goal = (npc.dirSign > 0.0f) ? npc.endPos : npc.startPos;
+            Vec3 toGoal{goal.x - npc.pos.x, 0.0f, goal.z - npc.pos.z};
+            float dist = length(toGoal);
+            if (dist < 0.6f) {
+                npc.dirSign = -npc.dirSign;
+                goal = (npc.dirSign > 0.0f) ? npc.endPos : npc.startPos;
+                toGoal = {goal.x - npc.pos.x, 0.0f, goal.z - npc.pos.z};
+                dist = fmaxf(length(toGoal), 0.001f);
+            }
+            Vec3 dir = toGoal * (1.0f / dist);
+            npc.yaw = atan2f(-dir.x, -dir.z);
+            npc.pos.x += dir.x * npc.speed * dt;
+            npc.pos.z += dir.z * npc.speed * dt;
+            npc.pos.y = groundAt(npc.pos.x, npc.pos.z);
+            stepCharAnim(npc.anim, npc.speed, true, dt);
         }
 
         if (rumbleLeft > 0 && (rumbleLeft -= dt) <= 0) rumble(0, 0, 0);
@@ -2116,11 +2549,15 @@ public:
         tileZ = stableWorldTile(pos.z, gridOrigin, kTileSize, 2 * kTileBias, tileZ + kTileBias) - kTileBias;
         if (tileX != windowX || tileZ != windowZ) {
             rebuildWindow(tileX, tileZ);
+            groundParkedVehicles();
         } else {
             const float scOrigin = -float(2 * kTileBias) * kTexCellSize;
             int scx = stableWorldTile(pos.x, scOrigin, kTexCellSize, 4 * kTileBias, nearCellX + 2 * kTileBias) - 2 * kTileBias;
             int scz = stableWorldTile(pos.z, scOrigin, kTexCellSize, 4 * kTileBias, nearCellZ + 2 * kTileBias) - 2 * kTileBias;
-            if (scx != nearCellX || scz != nearCellZ) rebuildNearCells(scx, scz);
+            if (scx != nearCellX || scz != nearCellZ) {
+                rebuildNearCells(scx, scz);
+                groundParkedVehicles();
+            }
         }
 
         if (dt > 1e-5f) fpsSmoothed = lerpf(fpsSmoothed, 1.0f / dt, 0.08f);
@@ -2139,26 +2576,42 @@ public:
         d->SetStreamSource(0, m.vb, 0, sizeof(Vertex));
         d->SetIndices(m.ib);
         d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m.vertices, 0, m.triangles);
+        statTotalGpuDraws++;
     }
 
-    void drawSkyGradient() {
-        const float W = float(width()), H = float(height());
-        begin2D();
-        // 12-band smooth Leonida tropical sky zenith -> coastal Vice horizon gradient
-        const int kBands = 12;
-        const float horizonH = H * 0.66f;
-        for (int b = 0; b < kBands; ++b) {
-            float t = float(b) / float(kBands - 1);
-            float tCurve = powf(t, 1.25f);
-            unsigned r = unsigned(lerpf(50.0f, 190.0f, tCurve));
-            unsigned g = unsigned(lerpf(110.0f, 216.0f, tCurve));
-            unsigned bl = unsigned(lerpf(202.0f, 236.0f, tCurve));
-            float y0 = (horizonH * float(b)) / float(kBands);
-            float bh = (horizonH / float(kBands)) + 1.5f;
-            drawRect(0.0f, y0, W, bh, rgba(r, g, bl, 255));
-        }
-        drawRect(0.0f, horizonH, W, H - horizonH, rgba(186, 212, 232, 255));
-        end2D();
+    void drawSmoothSkyDome(Vec3 eye, Vec3 camTarget, Vec3 sunDir) {
+        IDirect3DDevice9* d = device();
+        Vec3 fwd = normalize(camTarget - eye);
+        Vec3 right = normalize(cross({0, 1, 0}, fwd));
+        Vec3 up = cross(fwd, right);
+        const float tanHalfFov = tanf(30.0f * kPi / 180.0f);
+        const float aspect = float(width()) / float(height());
+        Vec4 bx{right.x * tanHalfFov * aspect, right.y * tanHalfFov * aspect, right.z * tanHalfFov * aspect, 0.0f};
+        Vec4 by{up.x * tanHalfFov, up.y * tanHalfFov, up.z * tanHalfFov, 0.0f};
+        Vec4 bz{fwd.x, fwd.y, fwd.z, 0.0f};
+        Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, 0.0f};
+        Vec4 lCol{1.16f, 1.03f, 0.86f, 1.0f};
+        Vec4 sZen{0.17f, 0.42f, 0.80f, 1.0f};
+        Vec4 sHor{0.68f, 0.80f, 0.91f, 1.0f};
+
+        d->SetRenderState(D3DRS_ZENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        d->SetVertexDeclaration(fsDecl);
+        d->SetVertexShader(skyVs);
+        d->SetPixelShader(skyPs);
+        setVertexConstants(0, &bx.x, 1);
+        setVertexConstants(1, &by.x, 1);
+        setVertexConstants(2, &bz.x, 1);
+        setPixelConstants(0, &lDir.x, 1);
+        setPixelConstants(1, &lCol.x, 1);
+        setPixelConstants(2, &sZen.x, 1);
+        setPixelConstants(3, &sHor.x, 1);
+        d->SetStreamSource(0, fsQuad.vb, 0, sizeof(Vertex));
+        d->SetIndices(fsQuad.ib);
+        d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, fsQuad.vertices, 0, fsQuad.triangles);
+        statTotalGpuDraws++;
     }
 
     void drawContactShadow(Vec3 groundPos, float yawAng, float sx, float sz, float alpha, const Mat4& viewProj) {
@@ -2169,6 +2622,8 @@ public:
         d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
         d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        Vec4 zeroP{0, 0, 0, 0};
+        setPixelConstants(12, &zeroP.x, 1);
         Mat4 shWorld = scaling({sx, 1.0f, sz}) * rotationY(yawAng) * translation(groundPos);
         drawMesh(shadowQuad, shWorld, viewProj, blobShadow, {0.0f, 0.0f, 0.0f, alpha});
         d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
@@ -2177,7 +2632,7 @@ public:
     }
 
     void drawGlossModel(const Model* m, const Mat4& world, const Mat4& viewProj,
-                        Vec3 sunDir, Vec3 eye, float clearcoat, float specBoost) {
+                        Vec3 sunDir, Vec3 eye, float clearcoat, float specBoost, Vec4 charParams = {0, 0, 0, 0}) {
         if (!m || !m->vertices || !m->indices || m->parts.empty()) return;
         IDirect3DDevice9* d = device();
         d->SetVertexDeclaration(modelVertexDeclaration());
@@ -2193,14 +2648,16 @@ public:
         setVertexConstants(4, world.m, 4);
 
         Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, specBoost};
-        // M38: lower sky ambient + warmer sun (contrast); the shader's filmic shoulder rolls highlights off.
         Vec4 lCol{1.16f, 1.03f, 0.86f, 1.0f};
-        Vec4 lAmb{0.33f, 0.38f, 0.47f, clearcoat};
+        Vec4 lAmb{0.34f, 0.39f, 0.48f, clearcoat};
         Vec4 ePos{eye.x, eye.y, eye.z, 0.0f};
+        Vec4 cpUse = charParams;
+        cpUse.w = shadowRT ? 1.0f : 0.0f;
         setPixelConstants(0, &lDir.x, 1);
         setPixelConstants(1, &lCol.x, 1);
         setPixelConstants(2, &lAmb.x, 1);
         setPixelConstants(4, &ePos.x, 1);
+        setPixelConstants(12, &cpUse.x, 1);
 
         d->SetStreamSource(0, m->vertices, 0, sizeof(ModelVertex));
         d->SetIndices(m->indices);
@@ -2211,49 +2668,74 @@ public:
             setPixelConstants(3, &tint.x, 1);
             d->SetTexture(0, pt.texture ? pt.texture : white);
             d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m->vertexCount, pt.firstIndex, pt.indexCount / 3);
+            statTotalGpuDraws++;
         }
     }
 
-    void drawCharacter(const CharRig& rig, Vec3 footOrigin, float charYaw,
-                       Vec3 sunDir, Vec3 eye, const Mat4& viewProj) {
+    void drawSkinnedRig(SkinnedRig& rig, const CharAnimState& anim, Vec3 footOrigin, float charYaw,
+                        Vec3 sunDir, Vec3 eye, const Mat4& viewProj) {
+        if (!rig.valid()) return;
+        skinCharacterToVB(rig, anim);
         const float gFloor = groundAt(footOrigin.x, footOrigin.z);
         const float hAbove = fmaxf(0.0f, footOrigin.y - gFloor);
-        const float shAlpha = clampf(0.58f * expf(-hAbove * 0.85f), 0.0f, 0.58f);
-        drawContactShadow({footOrigin.x, gFloor, footOrigin.z}, charYaw, 0.96f, 0.96f, shAlpha, viewProj);
+        const float shAlpha = clampf(0.32f * expf(-hAbove * 1.1f), 0.0f, 0.32f);
+        drawContactShadow({footOrigin.x, gFloor, footOrigin.z}, charYaw, 0.82f, 0.82f, shAlpha, viewProj);
 
-        if (rig.articulated()) {
-            float llegP = 0.04f, rlegP = -0.04f, larmP = -0.04f, rarmP = 0.04f;
-            float bobY = 0.005f * sinf(idleTime * 2.4f);
-            float torsoLean = 0.0f;
-            if (!isGrounded) {
-                llegP = 0.48f;
-                rlegP = -0.26f;
-                larmP = -0.45f;
-                rarmP = -0.45f;
-                bobY = 0.0f;
-            } else if (moveSpeed > 0.25f) {
-                const float amp = clampf(moveSpeed / 13.0f, 0.26f, 0.68f);
-                const float s = sinf(animPhase);
-                llegP = s * amp;
-                rlegP = -s * amp;
-                larmP = -s * amp * 0.80f;
-                rarmP = s * amp * 0.80f;
-                bobY = fabsf(cosf(animPhase)) * 0.035f * amp;
-                torsoLean = -0.07f * amp;
-            }
-            const Mat4 charRoot = rotationY(charYaw) * translation({footOrigin.x, footOrigin.y + bobY, footOrigin.z});
-            drawGlossModel(rig.torso, rotationX(torsoLean) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
-            drawGlossModel(rig.larm, rotationX(larmP) * translation({-rig.shX, rig.shY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
-            drawGlossModel(rig.rarm, rotationX(rarmP) * translation({rig.shX, rig.shY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
-            drawGlossModel(rig.lleg, rotationX(llegP) * translation({-rig.hipX, rig.hipY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
-            drawGlossModel(rig.rleg, rotationX(rlegP) * translation({rig.hipX, rig.hipY, 0.0f}) * charRoot, viewProj, sunDir, eye, 0.06f, 0.15f);
-        } else if (rig.full) {
+        IDirect3DDevice9* d = device();
+        d->SetVertexDeclaration(modelVertexDeclaration());
+        d->SetVertexShader(vs);
+        d->SetPixelShader(ps);
+        d->SetRenderState(D3DRS_ZENABLE, TRUE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+
+        Mat4 world = rotationY(charYaw) * translation(footOrigin);
+        Mat4 wvp = world * viewProj;
+        setVertexConstants(0, wvp.m, 4);
+        setVertexConstants(4, world.m, 4);
+
+        Vec4 lCol{1.16f, 1.03f, 0.86f, 1.0f};
+        Vec4 ePos{eye.x, eye.y, eye.z, 0.0f};
+        Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+        setPixelConstants(1, &lCol.x, 1);
+        setPixelConstants(3, &tint.x, 1);
+        setPixelConstants(4, &ePos.x, 1);
+
+        d->SetStreamSource(0, rig.dynVb, 0, sizeof(ModelVertex));
+        d->SetIndices(rig.ib);
+        const unsigned nVerts = unsigned(rig.srcVerts.size());
+
+        for (size_t pi = 0; pi < rig.parts.size(); ++pi) {
+            const SkinnedPart& sp = rig.parts[pi];
+            if (sp.idxCount < 3) continue;
+            // Per-material character response: subsurface warm skin wrap (1), natural hair/eye sheen (2), matte cloth/denim (0)
+            Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, (sp.matKind == 2) ? 0.12f : ((sp.matKind == 1) ? 0.07f : 0.09f)};
+            Vec4 lAmb{0.36f, 0.41f, 0.49f, (sp.matKind == 2) ? 0.04f : 0.02f};
+            const float shFlag = shadowRT ? 1.0f : 0.0f;
+            Vec4 cPar = (sp.matKind == 1) ? Vec4{0.42f, 0.10f, 0.05f, shFlag}
+                      : ((sp.matKind == 2) ? Vec4{0.10f, 0.12f, 0.16f, shFlag}
+                                           : Vec4{0.10f, 0.09f, 0.08f, shFlag});
+            setPixelConstants(0, &lDir.x, 1);
+            setPixelConstants(2, &lAmb.x, 1);
+            setPixelConstants(12, &cPar.x, 1);
+            d->SetTexture(0, sp.tex ? sp.tex : white);
+            d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, nVerts, sp.firstIdx, sp.idxCount / 3);
+            statTotalGpuDraws++;
+        }
+    }
+
+    void drawCharacter(int charIdx, Vec3 footOrigin, float charYaw,
+                       Vec3 sunDir, Vec3 eye, const Mat4& viewProj) {
+        if (skinnedChars[charIdx].valid()) {
+            drawSkinnedRig(skinnedChars[charIdx], playerAnim, footOrigin, charYaw, sunDir, eye, viewProj);
+            return;
+        }
+        const CharRig& rig = chars[charIdx];
+        if (rig.full) {
             Vec3 origin = footOrigin;
             origin.y -= rig.full->boundsMin.y;
             drawGlossModel(rig.full, rotationY(charYaw) * translation(origin), viewProj, sunDir, eye, 0.06f, 0.15f);
-        } else {
-            drawMesh(cube, rotationY(charYaw) * translation({footOrigin.x, footOrigin.y + 1.0f, footOrigin.z}),
-                     viewProj, white, {1.0f, 0.55f, 0.15f, 1});
         }
     }
 
@@ -2267,31 +2749,173 @@ public:
             float hRear = groundAt(v.pos.x - fwd.x * 1.6f, v.pos.z - fwd.z * 1.6f);
             float slopePitch = atan2f(hFront - hRear, 3.2f);
             float roll = clampf(-v.steer * (v.speed / 28.0f) * 0.08f, -0.09f, 0.09f);
-            drawContactShadow(v.pos, v.yaw, 2.38f, 5.10f, 0.74f, viewProj);
-            Mat4 vWorld = rotationZ(roll) * rotationX(slopePitch) * rotationY(v.yaw) * translation(v.pos);
-            drawGlossModel(v.model, vWorld, viewProj, sunDir, eye, 0.50f, 0.72f);
+            // Plant rubber tyre patch 1.5 cm onto asphalt + subtle ambient contact AO underneath chassis
+            Vec3 plantedPos{v.pos.x, (hFront + hRear) * 0.5f - 0.015f, v.pos.z};
+            drawContactShadow({plantedPos.x, plantedPos.y + 0.015f, plantedPos.z}, v.yaw, 2.25f, 4.85f, 0.42f, viewProj);
+            Mat4 vWorld = rotationZ(roll) * rotationX(slopePitch) * rotationY(v.yaw) * translation(plantedPos);
+            drawGlossModel(v.model, vWorld, viewProj, sunDir, eye, 0.62f, 0.88f, {0.0f, 0.0f, 0.08f, 0.0f});
         }
+    }
+
+    static void buildShadowCascadeMatrix(Vec3 focus, Vec3 sunDir, float halfExtent, float zSpan,
+                                         Mat4& outLightVP, Vec4 outRows[3]) {
+        Mat4 lView = lookAtLH(focus + sunDir * (zSpan * 0.5f), focus, {0, 1, 0});
+        // Snap orthographic origin to shadow texels (640x720 per cascade) to eliminate camera-motion shimmer!
+        const float stepX = (2.0f * halfExtent) / 640.0f;
+        const float stepY = (2.0f * halfExtent) / 720.0f;
+        lView.m[12] = floorf(lView.m[12] / stepX + 0.5f) * stepX;
+        lView.m[13] = floorf(lView.m[13] / stepY + 0.5f) * stepY;
+        outLightVP = lView * orthoBoxLH(halfExtent, halfExtent, 1.0f, zSpan);
+
+        // Convert row-vector clip (x_c, y_c, z_c) -> (u = 0.5*x_c + 0.5, v = -0.5*y_c + 0.5, z = z_c)
+        const float* m = outLightVP.m;
+        outRows[0] = {m[0] * 0.5f,  m[4] * 0.5f,  m[8] * 0.5f,  m[12] * 0.5f + 0.5f};
+        outRows[1] = {-m[1] * 0.5f, -m[5] * 0.5f, -m[9] * 0.5f, -m[13] * 0.5f + 0.5f};
+        outRows[2] = {m[2],         m[6],         m[10],        m[14]};
+        // Flag w > 0 on row 2? Wait: row 2.w IS m[14]! So pass enable flag via ShNear2 check? Wait: dot(float4(wp,1), ShNear2) uses ShNear2.w!
+    }
+
+    void renderShadowPass(Vec3 focus, Vec3 eye, Vec3 sunDir, Vec4 nearRows[3], Vec4 farRows[3]) {
+        statShadowDraws = 0;
+        if (!shadowRT || !shadowSurf) return;
+        IDirect3DDevice9* d = device();
+
+        Mat4 nearVP, farVP;
+        buildShadowCascadeMatrix(focus, sunDir, 12.5f, 140.0f, nearVP, nearRows);
+        buildShadowCascadeMatrix(focus, sunDir, 54.0f, 210.0f, farVP, farRows);
+
+        d->SetTexture(1, nullptr);
+        d->SetRenderTarget(0, shadowSurf);
+        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFFu, 1.0f, 0);
+        d->SetRenderState(D3DRS_ZENABLE, TRUE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+
+        auto drawCascadeBatches = [&](const Mat4& lvp, DWORD vpX, float maxDist, float minRadius, unsigned budget) {
+            D3DVIEWPORT9 vp{vpX, 0, 640, 720, 0.0f, 1.0f};
+            d->SetViewport(&vp);
+            d->SetVertexDeclaration(batchDecl);
+            d->SetVertexShader(shadowBatchVs);
+            d->SetPixelShader(shadowBatchPs);
+            d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+            setVertexConstants(0, lvp.m, 4);
+            bool boundCut = false;
+            unsigned used = 0;
+            for (size_t bi = 0; bi < batches.size() && used < budget; ++bi) {
+                const CellBatch& b = batches[bi];
+                if (b.isGround || b.isSkyline || b.blended || b.lodMode == kBatchFarBox) continue;
+                if (b.radius < minRadius) continue;
+                float dFocus = length(b.center - focus) - b.radius;
+                if (dFocus > maxDist) continue;
+                if (b.cutout != boundCut) {
+                    boundCut = b.cutout;
+                    d->SetPixelShader(boundCut ? shadowCutoutPs : shadowBatchPs);
+                    d->SetRenderState(D3DRS_CULLMODE, boundCut ? D3DCULL_NONE : D3DCULL_CCW);
+                }
+                if (boundCut) d->SetTexture(0, b.tex ? b.tex : white);
+                float boxConsts[8] = {b.centerScale.x, b.centerScale.y, b.centerScale.z, b.centerScale.w,
+                                      b.halfExt.x, b.halfExt.y, b.halfExt.z, b.halfExt.w};
+                setVertexConstants(4, boxConsts, 2);
+                d->SetStreamSource(0, b.vb, 0, sizeof(CompactVertex));
+                d->SetIndices(b.ib);
+                d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, b.vertices, 0, b.triangles);
+                used++;
+                statShadowDraws++;
+                statTotalGpuDraws++;
+            }
+            if (boundCut) d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+        };
+
+        // Cascade 0 (left 640x720): ultra-crisp near world (+/- 12.5 m = 3.6 cm/texel!) + vehicles + skinned player & nearby NPCs!
+        drawCascadeBatches(nearVP, 0, 17.5f, 0.30f, kShadowNearBudget);
+        {
+            d->SetVertexDeclaration(modelVertexDeclaration());
+            d->SetVertexShader(shadowLitVs);
+            d->SetPixelShader(shadowBatchPs);
+            d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+
+            for (size_t vi = 0; vi < vehicles.size(); ++vi) {
+                const ParkedVehicle& v = vehicles[vi];
+                if (!v.model || length(v.pos - focus) > 28.0f) continue;
+                Vec3 fwd{-sinf(v.yaw), 0.0f, -cosf(v.yaw)};
+                float hF = groundAt(v.pos.x + fwd.x * 1.6f, v.pos.z + fwd.z * 1.6f);
+                float hR = groundAt(v.pos.x - fwd.x * 1.6f, v.pos.z - fwd.z * 1.6f);
+                Mat4 vw = rotationX(atan2f(hF - hR, 3.2f)) * rotationY(v.yaw) *
+                          translation({v.pos.x, (hF + hR) * 0.5f - 0.015f, v.pos.z});
+                Mat4 wlvp = vw * nearVP;
+                setVertexConstants(0, wlvp.m, 4);
+                d->SetStreamSource(0, v.model->vertices, 0, sizeof(ModelVertex));
+                d->SetIndices(v.model->indices);
+                for (const ModelPart& pt : v.model->parts) {
+                    if (pt.indexCount < 3) continue;
+                    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, v.model->vertexCount, pt.firstIndex, pt.indexCount / 3);
+                    statShadowDraws++;
+                    statTotalGpuDraws++;
+                }
+            }
+
+            auto castSkinnedShadow = [&](SkinnedRig& rig, const CharAnimState& anim, Vec3 footOrigin, float cYaw) {
+                if (!rig.valid() || length(footOrigin - focus) > 25.0f) return;
+                skinCharacterToVB(rig, anim);
+                Mat4 cw = rotationY(cYaw) * translation(footOrigin) * nearVP;
+                setVertexConstants(0, cw.m, 4);
+                d->SetStreamSource(0, rig.dynVb, 0, sizeof(ModelVertex));
+                d->SetIndices(rig.ib);
+                const unsigned nv = unsigned(rig.srcVerts.size());
+                for (const SkinnedPart& sp : rig.parts) {
+                    if (sp.idxCount < 3) continue;
+                    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, nv, sp.firstIdx, sp.idxCount / 3);
+                    statShadowDraws++;
+                    statTotalGpuDraws++;
+                }
+            };
+            if (activeVehicle < 0) {
+                castSkinnedShadow(skinnedChars[activeChar], playerAnim, {pos.x, pos.y - kPlayerHalfH, pos.z}, yaw);
+            }
+            for (const AmbientNpc& npc : npcs) {
+                if (length(npc.pos - eye) <= 45.0f)
+                    castSkinnedShadow(npcRigs[npc.rigIdx], npc.anim, npc.pos, npc.yaw);
+            }
+            d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+        }
+
+        // Cascade 1 (right 640x720): mid/far architectural & palm shadows (+/- 54 m)
+        drawCascadeBatches(farVP, 640, 62.0f, 1.8f, kShadowFarBudget);
     }
 
     void render() override {
         IDirect3DDevice9* d = device();
-        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_ARGB(255, 130, 180, 228), 1.0f, 0);
-        drawSkyGradient();
+        statTotalGpuDraws = 0;
 
-        // Restore 3D depth, backface culling, and 8x anisotropic texture filtering after sky 2D pass.
+        IDirect3DSurface9* backSurf = nullptr;
+        d->GetRenderTarget(0, &backSurf);
+
+        const float baseCamDist = (camDistOverride > 0.05f) ? camDistOverride : ((activeVehicle >= 0) ? 6.8f : 5.2f);
+        const float baseTargetY = (camTargetYOverride > 0.01f) ? camTargetYOverride : ((activeVehicle >= 0) ? 1.05f : 1.38f);
+        Vec3 camTarget{pos.x, (pos.y - kPlayerHalfH) + baseTargetY, pos.z};
+        Vec3 desiredEye = camTarget + Vec3{sinf(camYaw) * cosf(camPitch), sinf(camPitch), cosf(camYaw) * cosf(camPitch)} * baseCamDist;
+        Vec3 eye = (camDistOverride > 0.05f) ? desiredEye : clipCamera(camTarget, desiredEye);
+        Mat4 view = lookAtLH(eye, camTarget, {0, 1, 0});
+        Mat4 proj = perspectiveLH(60 * kPi / 180, float(width()) / float(height()), 0.18f, kFarPlane);
+        Mat4 viewProj = view * proj;
+
+        Vec3 sunDir = normalize({0.42f, 0.78f, 0.46f});
+        Vec4 nearRows[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        Vec4 farRows[3]  = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        renderShadowPass(camTarget, eye, sunDir, nearRows, farRows);
+
+        // Render sky + 3D world into sceneRT (for FXAA resolve) or directly into backSurf as fallback
+        d->SetRenderTarget(0, sceneSurf ? sceneSurf : backSurf);
+        D3DVIEWPORT9 fullVp{0, 0, DWORD(width()), DWORD(height()), 0.0f, 1.0f};
+        d->SetViewport(&fullVp);
         d->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+
+        drawSmoothSkyDome(eye, camTarget, sunDir);
+
         d->SetRenderState(D3DRS_ZENABLE, TRUE);
         d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
         d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-
-        const float camDist = (activeVehicle >= 0) ? 6.8f : 5.2f;
-        Vec3 camTarget{pos.x, (pos.y - kPlayerHalfH) + ((activeVehicle >= 0) ? 1.05f : 1.38f), pos.z};
-        Vec3 desiredEye = camTarget + Vec3{sinf(camYaw) * cosf(camPitch), sinf(camPitch), cosf(camYaw) * cosf(camPitch)} * camDist;
-        Vec3 eye = clipCamera(camTarget, desiredEye);
-        Mat4 view = lookAtLH(eye, camTarget, {0, 1, 0});
-        Mat4 proj = perspectiveLH(60 * kPi / 180, float(width()) / float(height()), 0.2f, kFarPlane);
-        Mat4 viewProj = view * proj;
 
         d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC);
         d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
@@ -2300,13 +2924,17 @@ public:
         d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
         d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 
-        // Leonida warm coastal sun + hemisphere sky/ground bounce + exponential horizon haze
-        Vec3 sunDir = normalize({0.42f, 0.78f, 0.46f});
+        // Bind 1280x720 RGBA8 shadow atlas at sampler s1 with POINT + CLAMP (never hardware-filter packed RG bytes!)
+        d->SetTexture(1, shadowRT);
+        d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
         Vec4 light{sunDir.x, sunDir.y, sunDir.z, 0.16f};
-        // M38: was sun 1.04 + ambient 0.50 (=1.5x albedo, clipped facades to paper-white). Lower ambient, warmer
-        // sun, and the shader's filmic shoulder now keeps albedo rich and shade sides blue-dark.
         Vec4 lightCol{1.16f, 1.03f, 0.86f, 1.0f};
-        Vec4 ambient{0.32f, 0.37f, 0.46f, 1.0f};
+        Vec4 ambient{0.33f, 0.38f, 0.47f, float(shadowRT ? 1.0f : 0.0f)};
         Vec4 eyeFog{eye.x, eye.y, eye.z, 0.00145f};
         Vec4 fogHorizon{0.745f, 0.847f, 0.925f, 115.0f};
         setPixelConstants(0, &light.x, 1);
@@ -2314,6 +2942,8 @@ public:
         setPixelConstants(2, &ambient.x, 1);
         setPixelConstants(4, &eyeFog.x, 1);
         setPixelConstants(5, &fogHorizon.x, 1);
+        setPixelConstants(6, &nearRows[0].x, 3);
+        setPixelConstants(9, &farRows[0].x, 3);
 
         setLight({sunDir, {1.02f, 0.95f, 0.85f}, {0.46f, 0.50f, 0.58f}});
 
@@ -2321,9 +2951,48 @@ public:
         drawVehicles(sunDir, eye, viewProj);
         if (activeVehicle < 0) {
             Vec3 footOrigin{pos.x, pos.y - kPlayerHalfH, pos.z};
-            drawCharacter(chars[activeChar], footOrigin, yaw, sunDir, eye, viewProj);
+            drawCharacter(activeChar, footOrigin, yaw, sunDir, eye, viewProj);
         }
+        // Draw nearby animated Vice City sidewalk NPCs (<= 85 m, 1 draw call each!)
+        for (const AmbientNpc& npc : npcs) {
+            if (length(npc.pos - eye) <= 85.0f) {
+                drawSkinnedRig(npcRigs[npc.rigIdx], npc.anim, npc.pos, npc.yaw, sunDir, eye, viewProj);
+            }
+        }
+        d->SetTexture(1, nullptr);
+
+        // FXAA post-process resolve from sceneRT -> backSurf, keeping 2D Scaleform HUD crisp on top!
+        if (sceneSurf && sceneRT && backSurf) {
+            d->SetRenderTarget(0, backSurf);
+            d->SetViewport(&fullVp);
+            d->SetRenderState(D3DRS_ZENABLE, FALSE);
+            d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            d->SetVertexDeclaration(fsDecl);
+            d->SetVertexShader(fxaaVs);
+            d->SetPixelShader(fxaaPs);
+            Vec4 invScr{1.0f / float(width()), 1.0f / float(height()), 0.0f, 0.0f};
+            setPixelConstants(0, &invScr.x, 1);
+            d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            d->SetTexture(0, sceneRT);
+            d->SetStreamSource(0, fsQuad.vb, 0, sizeof(Vertex));
+            d->SetIndices(fsQuad.ib);
+            d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, fsQuad.vertices, 0, fsQuad.triangles);
+            statTotalGpuDraws++;
+            d->SetTexture(0, nullptr);
+        }
+        if (backSurf) backSurf->Release();
+
         drawHud();
+        if (frameIndex() <= 5 || frameIndex() % 15 == 0) {
+            log("leonida: m41 gpu_draws=%u (world=%u shadow=%u) <= 900 budget",
+                statTotalGpuDraws, statDraws, statShadowDraws);
+        }
     }
 
     void drawDistrict(Vec3 eye, const Mat4& viewProj) {
@@ -2398,7 +3067,8 @@ public:
             IDirect3DTexture9* drawTex = b.tex;
             if (b.texHash) {
                 const float hdDist = length(b.center - eye) - b.radius;
-                if (hdDist < kHdTexRange) {
+                const float maxRange = b.isGround ? kHdGroundTexRange : kHdTexRange;
+                if (hdDist < maxRange) {
                     if (IDirect3DTexture9* hd = hdTexFor(b.texHash)) { drawTex = hd; statHdDraws++; }
                 }
             }
@@ -2410,6 +3080,7 @@ public:
             d->SetIndices(b.ib);
             d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, b.vertices, 0, b.triangles);
             statDraws++;
+            statTotalGpuDraws++;
             if (b.isSkyline) statSkyDraws++;
             if (b.tex != white && b.tex != proxyPalette) statTexDraws++;
             if (b.lodMode == kBatchFarBox) statFarLod++;
@@ -2635,7 +3306,14 @@ public:
     void shutdown() override {
         rumble(0, 0, 0);
         releaseBatches();
+        for (int k = 0; k < 2; ++k) skinnedChars[k].release();
+        for (int k = 0; k < 6; ++k) npcRigs[k].release();
+        if (shadowSurf) shadowSurf->Release(), shadowSurf = nullptr;
+        if (shadowRT) shadowRT->Release(), shadowRT = nullptr;
+        if (sceneSurf) sceneSurf->Release(), sceneSurf = nullptr;
+        if (sceneRT) sceneRT->Release(), sceneRT = nullptr;
         if (proxyPalette) proxyPalette->Release(), proxyPalette = nullptr;
+        if (fsDecl) fsDecl->Release(), fsDecl = nullptr;
         if (batchDecl) batchDecl->Release(), batchDecl = nullptr;
         if (decl) decl->Release(), decl = nullptr;
         for (auto& kv : meshCache) delete kv.second;
