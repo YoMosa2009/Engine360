@@ -820,6 +820,7 @@ class LeonidaGame : public Game {
     }
 
     const ArchMesh* closePatchMeshFor(const std::string& relPath) {
+        closePatchUsed.insert(relPath);
         auto it = closePatchMeshCache.find(relPath);
         if (it != closePatchMeshCache.end()) return it->second;
         ArchMesh* m = new ArchMesh;
@@ -1020,7 +1021,9 @@ class LeonidaGame : public Game {
             }
             const float maxRange = b.isGround ? kHdGroundTexRange : kHdTexRange;
             if (dd >= maxRange) continue;
-            if (!hdLargerThanBase(b.texHash, b.tex)) continue;
+            // M43: protected M35 terrain/close_tex/ keeps its clean repairs in world_hd/ even when the clean mip is
+            // smaller than a scrambled 256x256 base; only skip smaller HD copies for regular world/ textures.
+            if (!b.isGround && !hdLargerThanBase(b.texHash, b.tex)) continue;
             hdCandidates.push_back({dd + (b.kind == kKindQuad ? kHdQuadPenalty : 0.0f), b.texHash});
         }
         std::sort(hdCandidates.begin(), hdCandidates.end());
@@ -1325,6 +1328,9 @@ class LeonidaGame : public Game {
     std::unordered_set<uint32_t> hdMeshManifest;
     std::unordered_map<uint32_t, ArchMesh*> hdMeshCache;
     std::unordered_set<uint32_t> hdMeshUsed;
+    std::unordered_set<uint32_t> meshUsed;
+    std::unordered_set<uint32_t> shadowMeshUsed;
+    std::unordered_set<std::string> closePatchUsed;
     bool hdMeshManifestRead = false;
     unsigned statHdMeshes = 0, statHdMeshTris = 0;
 
@@ -1367,7 +1373,23 @@ class LeonidaGame : public Game {
         }
     }
 
+    // M43: free all CPU-side ArchMesh caches once buildBatches() has uploaded them to GPU CellBatch VBs/IBs.
+    // Nothing outside buildBatches() reads ArchMesh*, and freeing them saves ~156 MiB of Xbox 360 unified RAM!
+    void purgeUnusedCpuMeshes() {
+        for (auto& kv : meshCache) delete kv.second;
+        meshCache.clear();
+        for (auto& kv : hdMeshCache) delete kv.second;
+        hdMeshCache.clear();
+        for (auto& kv : shadowMeshCache) delete kv.second;
+        shadowMeshCache.clear();
+        for (auto& kv : closePatchMeshCache) delete kv.second;
+        closePatchMeshCache.clear();
+        for (auto& kv : skyPatchMeshCache) delete kv.second;
+        skyPatchMeshCache.clear();
+    }
+
     const ArchMesh* meshFor(uint32_t nameHash) {
+        meshUsed.insert(nameHash);
         auto it = meshCache.find(nameHash);
         if (it != meshCache.end()) return it->second;
         if (!manifestRead) readMeshManifest();
@@ -1393,6 +1415,7 @@ class LeonidaGame : public Game {
     std::unordered_set<uint32_t> shadowMeshManifest;
     bool shadowMeshManifestRead = false;
     const ArchMesh* shadowMeshFor(uint32_t nameHash) {
+        shadowMeshUsed.insert(nameHash);
         auto it = shadowMeshCache.find(nameHash);
         if (it != shadowMeshCache.end()) return it->second;
         if (!shadowMeshManifestRead) {
@@ -1446,6 +1469,17 @@ class LeonidaGame : public Game {
             if (kv.second) { total += texBytesEstimate(kv.second); count++; }
         return total;
     }
+    template <class Map> static size_t archMapBytes(const Map& m, unsigned& count) {
+        size_t total = 0;
+        count = 0;
+        for (const auto& kv : m) {
+            if (!kv.second) continue;
+            count++;
+            total += sizeof(ArchMesh) + kv.second->v.capacity() * sizeof(Vertex) +
+                     kv.second->i.capacity() * sizeof(uint16_t) + kv.second->parts.capacity() * sizeof(MeshPart);
+        }
+        return total;
+    }
     void logMemoryBreakdown(const char* when) {
         unsigned nWorld = 0, nClose = 0, nSheet = 0, nSky = 0;
         const size_t world = texMapBytes(worldTexCache, nWorld), close = texMapBytes(closeTexCache, nClose);
@@ -1453,12 +1487,21 @@ class LeonidaGame : public Game {
         size_t atlas = 0;
         for (const SkyAtlas& at : skyAtlases) atlas += texBytesEstimate(at.tex);
         const size_t rts = texBytesEstimate(sceneRT) + texBytesEstimate(shadowRT);
+        const size_t texTotal = world + close + sheet + sky + atlas + hdBytes + rts;
+        unsigned nBaseM = 0, nHdM = 0, nShdM = 0, nCloseM = 0, nSkyM = 0;
+        const size_t baseM = archMapBytes(meshCache, nBaseM), hdM = archMapBytes(hdMeshCache, nHdM);
+        const size_t shdM = archMapBytes(shadowMeshCache, nShdM), closeM = archMapBytes(closePatchMeshCache, nCloseM);
+        const size_t skyM = archMapBytes(skyPatchMeshCache, nSkyM);
+        const size_t cpuMeshTotal = baseM + hdM + shdM + closeM + skyM;
+        const size_t grandTotal = texTotal + batchBytes + shadowBytes + cpuMeshTotal;
         log("leonida: m42 mem (%s) worldtex %u (%u KiB) closetex %u (%u KiB) sheets %u (%u KiB) skytex %u (%u KiB) "
-            "skyatlas %u KiB hdtex %u KiB (denied %u) | geom %u KiB shadowgeom %u KiB | rt %u KiB | textures total %u KiB | worldtex purged %u",
+            "skyatlas %u KiB hdtex %u KiB (denied %u) | geom %u KiB shadowgeom %u KiB | rt %u KiB | "
+            "textures total %u KiB | cpumesh %u KiB (base %u hd %u shd %u close %u sky %u) | total %u KiB | worldtex purged %u",
             when, nWorld, unsigned(world >> 10), nClose, unsigned(close >> 10), nSheet, unsigned(sheet >> 10), nSky,
             unsigned(sky >> 10), unsigned(atlas >> 10), unsigned(hdBytes >> 10), statHdDenied, unsigned(batchBytes >> 10),
-            unsigned(shadowBytes >> 10), unsigned(rts >> 10),
-            unsigned((world + close + sheet + sky + atlas + hdBytes + rts) >> 10), statWorldTexPurged);
+            unsigned(shadowBytes >> 10), unsigned(rts >> 10), unsigned(texTotal >> 10), unsigned(cpuMeshTotal >> 10),
+            unsigned(baseM >> 10), unsigned(hdM >> 10), unsigned(shdM >> 10), unsigned(closeM >> 10), unsigned(skyM >> 10),
+            unsigned(grandTotal >> 10), statWorldTexPurged);
     }
 
     std::vector<Vec4> hdSpheres;  // M42: xyz centre, w radius; ranges referenced by CellBatch::sphFirst/sphCount
@@ -1898,10 +1941,13 @@ class LeonidaGame : public Game {
                 if (hasMesh(n.nameHash)) addSolid(n.world);
             }
         }
+        closePatchUsed.clear();
         emitTerrainBatches();
         emitSkylineBatches();
         meshInstances = boxInstances = texturedInstances = 0;
         hdMeshUsed.clear();
+        meshUsed.clear();
+        shadowMeshUsed.clear();
         statHdMeshes = statHdMeshTris = 0;
 
         // Spatial grid of 16 m cells already covered by real 3D architectural meshes (O(1) manifest check, zero disk I/O).
@@ -1977,9 +2023,10 @@ class LeonidaGame : public Game {
                             const int bz = int(floorf(n.center.z / 128.0f));
                             blockKey = (1ULL << 60) | (uint64_t(uint32_t(bx + 0x8000)) << 32) | uint32_t(bz + 0x8000);
                         } else {
-                            const uint32_t qx = (tgx >= nearCellX) ? 1u : 0u;
-                            const uint32_t qz = (tgz >= nearCellZ) ? 1u : 0u;
-                            blockKey = (2ULL << 60) | (uint64_t(qx) << 1) | uint64_t(qz);
+                            // M43: merge outer-ring (cellDist >= 1) per texture instead of splitting across 4 quadrants
+                            // (saves 50-67 duplicate draws in dense views; kBatchMaxVerts splits large geometry and
+                            // hdSpheres tracks per-instance spheres for HD texture priority).
+                            blockKey = (2ULL << 60);
                         }
                         // Keep 100% real .dds textures on close fences/signs/windows/facades (< 52 m: minTexIdx=12);
                         // merge minor distant hardware onto proxyPalette so total GPU draws stay <= 860 with 0 skips!
@@ -2008,23 +2055,24 @@ class LeonidaGame : public Game {
                                 meshItems.push_back({blockKey, texKey, id, uint16_t(pi), tex && cut, false, 0u, am, tex});
                             }
                         }
-                        // M42 merged shadow casters: decimated base mesh (not the HD LOD0), opaque parts only, instances
-                        // the far cascade can reach from anywhere in the near cell; small parts only in the near cell.
+                        // M42/M43 merged shadow casters: 32 m caster grid so the near cascade (+/-12.5 m) culls 75% of the
+                        // 64 m cell. Own cell keeps exact rendered mesh for small/medium props (< 8 m: umbrellas/chairs/awnings)
+                        // and uses decimated shadow meshes for large buildings (>= 8 m) and neighbour cells.
                         if (cellDist <= 1 && n.radius >= (cellDist == 0 ? 0.3f : 1.5f)) {
                             const float sdx = n.center.x - (float(nearCellX) + 0.5f) * kTexCellSize;
                             const float sdz = n.center.z - (float(nearCellZ) + 0.5f) * kTexCellSize;
                             const float sReach = kShadowCasterReach + n.radius;
                             if (sdx * sdx + sdz * sdz <= sReach * sReach) {
-                                // Own cell: cast from the exact rendered mesh (thin canopies/awnings survive; near cascade is
-                                // 3.6 cm/texel). Neighbour cells: decimated shadow mesh.
-                                const ArchMesh* sm = (cellDist == 0) ? am : shadowMeshFor(n.nameHash);
-                                if (!sm && shadowMeshManifest.empty()) sm = meshFor(n.nameHash);  // no shadow set installed
+                                const ArchMesh* sm = (cellDist == 0 && n.radius < 8.0f) ? am : shadowMeshFor(n.nameHash);
+                                if (!sm) sm = (cellDist == 0) ? am : (shadowMeshManifest.empty() ? meshFor(n.nameHash) : nullptr);
                                 if (sm && sm->parts.empty()) sm = nullptr;
+                                const int sgx = int(floorf(n.center.x / 32.0f));
+                                const int sgz = int(floorf(n.center.z / 32.0f));
                                 for (size_t spi = 0; sm && spi < sm->parts.size(); spi++) {
                                     const MeshPart& smp = sm->parts[spi];
                                     if (smp.texHash && (cutoutTexSet.count(smp.texHash) || decalTexSet.count(smp.texHash))) continue;
                                     if (cellDist > 0 && smp.idxCount < 36) continue;
-                                    shadowItems.push_back({solidKey(tgx, tgz), id, uint16_t(spi), sm});
+                                    shadowItems.push_back({solidKey(sgx, sgz), id, uint16_t(spi), sm});
                                 }
                             }
                         }
@@ -2184,6 +2232,7 @@ class LeonidaGame : public Game {
             }
             si = sj;
         }
+        purgeUnusedCpuMeshes();
 
         // 1b. Shared far-LOD palette massing batch:
         std::sort(farItems.begin(), farItems.end(), [](const FarInstItem& a, const FarInstItem& b) {
@@ -3801,8 +3850,10 @@ public:
         if (decl) decl->Release(), decl = nullptr;
         for (auto& kv : meshCache) delete kv.second;
         for (auto& kv : hdMeshCache) delete kv.second;
+        for (auto& kv : shadowMeshCache) delete kv.second;
         hdMeshCache.clear();
         meshCache.clear();
+        shadowMeshCache.clear();
         for (auto& kv : closePatchMeshCache) delete kv.second;
         closePatchMeshCache.clear();
         for (auto& kv : skyPatchMeshCache) delete kv.second;
