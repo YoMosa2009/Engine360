@@ -2084,14 +2084,15 @@ class LeonidaGame : public Game {
                 const int cellDist = std::max(abs(tgx - nearCellX), abs(tgz - nearCellZ));
                 const float dxP = n.center.x - pos.x, dzP = n.center.z - pos.z;
                 const float dist2dSq = dxP * dxP + dzP * dzP;
-                // M41b Xbox 360 budget-safe 3D hierarchy (~70-85 MiB geom, <= 860 total GPU draws, 0 skips):
-                // - All buildings >= 14 m render real 3D .e3p meshes out to 192 m (cellDist <= 2), seamlessly handing off to textured SLOD skyline (zero grey AABB boxes!)
-                // - Medium houses/walls/fences render real 3D .e3p out to 128 m (cellDist <= 1); small props within 64 m (cellDist == 0).
+                // M45 whole-map quality:
+                // - Use un-shredded HD meshes out to cellDist <= 1 (128 m) for buildings/houses (radius >= 3.5 m) so
+                //   mid-range buildings never show M27 pyfqmr wall holes!
+                // - Keep utility poles / medium props (radius >= 1.2 m) in cellDist <= 1 so transformers never float!
                 const bool inNearWindow = (n.radius >= 14.0f) ? (cellDist <= kNearCellRadius)
-                                        : ((n.radius >= 2.0f) ? (cellDist <= 1) : (cellDist == 0));
+                                        : ((n.radius >= 1.2f) ? (cellDist <= 1) : (cellDist == 0));
 
                 if (inNearWindow) {
-                    const ArchMesh* hdAm = (cellDist == 0) ? hdMeshFor(n.nameHash) : nullptr;
+                    const ArchMesh* hdAm = (cellDist == 0 || (cellDist == 1 && n.radius >= 3.5f)) ? hdMeshFor(n.nameHash) : nullptr;
                     const ArchMesh* am = hdAm ? hdAm : meshFor(n.nameHash);
                     if (hdAm) {
                         statHdMeshes++;
@@ -2109,9 +2110,8 @@ class LeonidaGame : public Game {
                             // hdSpheres tracks per-instance spheres for HD texture priority).
                             blockKey = (2ULL << 60);
                         }
-                        // Keep 100% real .dds textures on close fences/signs/windows/facades (< 52 m: minTexIdx=12);
-                        // merge minor distant hardware onto proxyPalette so total GPU draws stay <= 860 with 0 skips!
-                        const uint32_t minTexIdx = (dist2dSq <= 52.0f * 52.0f) ? 12u : ((cellDist <= 1) ? 450u : 1200u);
+                        // M45/M46: keep real Rockstar .dds textures on close/mid buildings (52 m: 12, cellDist==1: 180, cellDist==2: 450)
+                        const uint32_t minTexIdx = (dist2dSq <= 52.0f * 52.0f) ? 12u : ((cellDist <= 1) ? 180u : 450u);
                         bool anyTex = false;
                         for (size_t pi = 0; pi < am->parts.size(); pi++) {
                             const MeshPart& mp = am->parts[pi];
@@ -2658,50 +2658,51 @@ class LeonidaGame : public Game {
         const float bounceAmp = wWalk * 0.018f + wRun * 0.038f + wSprint * 0.048f;
         pelvisShift.y = -bounceAmp * (0.5f - 0.5f * c2) + idle * 0.004f * sinf(a.idleTime * 2.1f);
         pelvisShift.x = (wWalk * (0.016f + 0.010f * fem) + wRun * 0.012f) * c1 + idle * (0.008f * fem);
-        const float hipRoll = (wWalk * (0.045f + 0.035f * fem) + wRun * 0.040f + wSprint * 0.045f) * s1;
-        const float hipYaw  = (wWalk * 0.085f + wRun * 0.13f + wSprint * 0.17f) * s1 + idle * 0.04f * sinf(a.idleTime * 0.65f);
+        // M46: natural GTA 5 relaxed contrapposto idle stance (relaxed shoulder drop, natural elbow bend, relaxed wrists, subtle hip/knee shift)
+        const float hipRoll = (wWalk * (0.045f + 0.035f * fem) + wRun * 0.040f + wSprint * 0.045f) * s1 + idle * (0.035f + 0.025f * fem);
+        const float hipYaw  = (wWalk * 0.085f + wRun * 0.13f + wSprint * 0.17f) * s1 + idle * (0.06f + 0.04f * sinf(a.idleTime * 0.65f));
         localRot[1] = rotationZ(hipRoll) * rotationY(hipYaw);
 
         // 2. Spine forward athletic lean + counter-twist + idle breathing
-        const float lean = -(wWalk * 0.045f + wRun * 0.15f + wSprint * 0.25f + wAir * 0.10f);
+        const float lean = -(wWalk * 0.045f + wRun * 0.15f + wSprint * 0.25f + wAir * 0.10f) + idle * 0.025f;
         const float twist = -hipYaw * 0.55f;
         const float breath = idle * 0.016f * sinf(a.idleTime * 2.1f);
-        localRot[2] = rotationX(lean * 0.35f) * rotationY(twist * 0.45f) * rotationZ(-hipRoll * 0.5f);
-        localRot[3] = rotationX(lean * 0.35f + breath) * rotationY(twist * 0.55f);
+        localRot[2] = rotationX(lean * 0.35f) * rotationY(twist * 0.45f) * rotationZ(-hipRoll * 0.55f);
+        localRot[3] = rotationX(lean * 0.35f + breath) * rotationY(twist * 0.55f) * rotationZ(-hipRoll * 0.35f);
         localRot[4] = rotationX(lean * 0.30f + breath) * rotationY(twist * 0.50f);
 
         // 3. Stabilized Neck & Head gaze + subtle natural idle glance
-        const float headLookY = idle * 0.09f * sinf(a.idleTime * 0.52f) - twist * 0.45f;
+        const float headLookY = idle * 0.09f * sinf(a.idleTime * 0.52f) - twist * 0.50f;
         const float headPitch = -lean * 0.68f + idle * 0.025f * cosf(a.idleTime * 0.85f) + bounceAmp * 0.6f * s2;
         localRot[5] = rotationX(headPitch * 0.45f) * rotationY(headLookY * 0.45f);
         localRot[6] = rotationX(headPitch * 0.55f) * rotationY(headLookY * 0.55f);
 
-        // 4. Clavicles, UpperArms (exact per-mesh bind-pose arm slope -> natural relaxed hang without shoulder/ribcage crunch!), Forearms
-        const float baseAdduct = rig.restArmAdduct * (1.0f - 0.30f * wAir) - (wRun * 0.06f + wSprint * 0.10f);
+        // 4. Clavicles, UpperArms (relaxed downward hang during idle instead of stiff A-pose!), Forearms & relaxed wrists
+        const float baseAdduct = rig.restArmAdduct * (1.0f - 0.30f * wAir) + idle * 0.13f - (wRun * 0.06f + wSprint * 0.10f);
         const float armSwingAmp = wWalk * 0.30f + wRun * 0.64f + wSprint * 0.90f;
-        const float lArmSwing = -s1 * armSwingAmp + wAir * 0.42f + idle * 0.020f * sinf(a.idleTime * 1.4f);
-        const float rArmSwing =  s1 * armSwingAmp + wAir * 0.42f - idle * 0.020f * sinf(a.idleTime * 1.4f);
-        localRot[7]  = rotationZ(0.03f) * rotationY(-s1 * 0.04f * loco);
-        localRot[11] = rotationZ(-0.03f) * rotationY(-s1 * 0.04f * loco);
+        const float lArmSwing = -s1 * armSwingAmp + wAir * 0.42f + idle * (0.04f + 0.020f * sinf(a.idleTime * 1.4f));
+        const float rArmSwing =  s1 * armSwingAmp + wAir * 0.42f + idle * (-0.03f - 0.020f * sinf(a.idleTime * 1.4f));
+        localRot[7]  = rotationZ(0.05f * idle + 0.03f) * rotationY(-s1 * 0.04f * loco);
+        localRot[11] = rotationZ(-0.05f * idle - 0.03f) * rotationY(-s1 * 0.04f * loco);
         localRot[8]  = rotationZ(baseAdduct)  * rotationX(lArmSwing);
         localRot[12] = rotationZ(-baseAdduct) * rotationX(rArmSwing);
 
-        // Elbows bend forward (+X rotation in LH Y-up for hanging arm!) deeper on forward swing & during run/sprint
-        const float elbowBase = idle * 0.14f + wWalk * 0.26f + wRun * 0.85f + wSprint * 1.15f + wAir * 0.62f;
+        // Elbows bend forward naturally (+X rotation) and wrists relax inward during idle
+        const float elbowBase = idle * 0.22f + wWalk * 0.26f + wRun * 0.85f + wSprint * 1.15f + wAir * 0.62f;
         const float lElbow = elbowBase + fmaxf(0.0f, lArmSwing) * 0.42f;
         const float rElbow = elbowBase + fmaxf(0.0f, rArmSwing) * 0.42f;
-        localRot[9]  = rotationX(lElbow);
-        localRot[13] = rotationX(rElbow);
-        localRot[10] = rotationX(0.06f * loco);
-        localRot[14] = rotationX(0.06f * loco);
+        localRot[9]  = rotationX(lElbow) * rotationZ(-0.06f * idle);
+        localRot[13] = rotationX(rElbow) * rotationZ(0.06f * idle);
+        localRot[10] = rotationZ(0.14f * idle) * rotationX(0.08f * idle + 0.06f * loco);
+        localRot[14] = rotationZ(-0.14f * idle) * rotationX(0.08f * idle + 0.06f * loco);
 
-        // 5. Thighs, Calves (real knee bend -X during swing recovery!), and Feet (heel-strike / toe-off!)
+        // 5. Thighs, Calves (real knee bend + subtle idle contrapposto on left leg), and Feet
         const float thighAmp = wWalk * 0.42f + wRun * 0.70f + wSprint * 0.92f;
         const float kneeAmp  = wWalk * 0.66f + wRun * 1.20f + wSprint * 1.48f;
-        float lThigh = s1 * thighAmp + wAir * 0.50f;
-        float rThigh = -s1 * thighAmp - wAir * 0.20f;
-        float lKnee  = -fmaxf(0.0f, c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.75f;
-        float rKnee  = -fmaxf(0.0f, -c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.42f;
+        float lThigh = s1 * thighAmp + wAir * 0.50f + idle * 0.07f;
+        float rThigh = -s1 * thighAmp - wAir * 0.20f - idle * 0.02f;
+        float lKnee  = -fmaxf(0.0f, c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.75f - idle * 0.11f;
+        float rKnee  = -fmaxf(0.0f, -c1 * 0.85f + 0.15f) * kneeAmp - wWalk * 0.05f - wAir * 0.42f - idle * 0.02f;
         float lAnkle = -0.35f * lKnee + (s1 > 0.2f ? 0.14f * loco : -0.10f * loco);
         float rAnkle = -0.35f * rKnee + (-s1 > 0.2f ? 0.14f * loco : -0.10f * loco);
 
