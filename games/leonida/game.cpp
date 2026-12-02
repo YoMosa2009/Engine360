@@ -2116,8 +2116,8 @@ class LeonidaGame : public Game {
                             // hdSpheres tracks per-instance spheres for HD texture priority).
                             blockKey = (2ULL << 60);
                         }
-                        // M45/M46: keep real Rockstar .dds textures on close/mid buildings (52 m: 12, cellDist==1: 180, cellDist==2: 450)
-                        const uint32_t minTexIdx = (dist2dSq <= 52.0f * 52.0f) ? 12u : ((cellDist <= 1) ? 180u : 450u);
+                        // M54: keep real Rockstar .dds textures on close/mid buildings (52 m: 12, cellDist==1: 270, cellDist==2: 660) to push all 12 views under 600 draws
+                        const uint32_t minTexIdx = (dist2dSq <= 52.0f * 52.0f) ? 12u : ((cellDist <= 1) ? 270u : 660u);
                         bool anyTex = false;
                         for (size_t pi = 0; pi < am->parts.size(); pi++) {
                             const MeshPart& mp = am->parts[pi];
