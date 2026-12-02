@@ -2,7 +2,7 @@
 // M41c Xenos xost-clean: xost has no OpFunctionCall, refuses `&&`/`?:` branches and multiply-stored locals,
 // and clamp()/step() bounds must be scalar literals, so helpers are token-pasting macros and masks are step() products.
 #version 450
-layout(location = 0) in vec3 vN;
+layout(location = 0) in vec4 vN;   // xyz normal, w baked vertex AO (M42)
 layout(location = 1) in vec2 vUV;
 layout(location = 2) in vec3 vWP;
 layout(location = 0) uniform vec4 LightDir;
@@ -57,8 +57,14 @@ layout(location = 0) out vec4 outColor;
     float OUT = mix(mix(na##S, nb##S, nu##S.x), mix(nc##S, nd##S, nu##S.x), nu##S.y);
 
 void main() {
-    vec3 nrm0 = normalize(vN);
-    vec3 albedo0 = texture(Albedo, vUV).rgb * Tint.rgb;
+    vec3 nrm0 = normalize(vN.xyz);
+    float tagV = dot(vN, vec4(0.0, 0.0, 0.0, 255.0));
+    float tintIdx = floor(tagV * (1.0 / 16.0) + 0.03);
+    float vao = clamp((tagV - tintIdx * 16.0) * (1.0 / 15.0), 0.0, 1.0);
+    float tintHue = mix(0.015 + tintIdx * 0.013, 0.40 + (tintIdx - 11.0) * 0.04, step(10.5, tintIdx));
+    vec3 tintRgb = clamp(abs(fract(vec3(tintHue) + vec3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    vec3 tintMul = mix(vec3(1.0), mix(vec3(1.0), tintRgb, 0.17), step(tintIdx, 14.5));
+    vec3 albedo0 = texture(Albedo, vUV).rgb * Tint.rgb * tintMul;
 
     vec3 toEye = EyeFog.xyz - vWP;
     float dist = max(length(toEye), 0.001);
@@ -101,11 +107,11 @@ void main() {
 
     vec3 groundBounce = Ambient.rgb * vec3(0.82, 0.75, 0.68);
     float cavAO = mix(0.86, 1.0, clamp(nrm.y * 0.45 + 0.55, 0.0, 1.0));
-    vec3 hemiAmb = mix(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * cavAO;
+    vec3 hemiAmb = mix(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * (cavAO * vao);
 
     float ndl = dot(nrm, LightDir.xyz);
     float shadowFactor = mix(0.24, 1.0, sh);
-    float diff = clamp(ndl * 0.88 + 0.12, 0.0, 1.0) * clamp(ndl * 3.2 + 0.22, 0.0, 1.0) * shadowFactor;
+    float diff = clamp(ndl * 0.88 + 0.12, 0.0, 1.0) * clamp(ndl * 3.2 + 0.22, 0.0, 1.0) * shadowFactor * mix(1.0, vao, 0.3);
 
     vec3 halfDir = LightDir.xyz + toEye * invDist;
     float invHalfLen = 1.0 / max(length(halfDir), 0.001);

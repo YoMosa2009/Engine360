@@ -73,19 +73,25 @@ float evalSunShadow(float3 wp, float3 nrm) {
     return 1.0;
 }
 
-float4 main(float3 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) : COLOR {
+float4 main(float4 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) : COLOR {
     float4 tex = tex2D(Albedo, uv);
     clip(tex.a - (0.42 * Tint.w));
-    float3 nrm = normalize(n);
+    float3 nrm = normalize(n.xyz);
+    float tagV = n.w * 255.0;
+    float tintIdx = floor(tagV * (1.0 / 16.0) + 0.03);
+    float vao = saturate((tagV - tintIdx * 16.0) * (1.0 / 15.0));
+    float tintHue = lerp(0.015 + tintIdx * 0.013, 0.40 + (tintIdx - 11.0) * 0.04, step(10.5, tintIdx));
+    float3 tintRgb = saturate(abs(frac(tintHue + float3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0);
+    float3 tintMul = lerp(float3(1.0, 1.0, 1.0), lerp(float3(1.0, 1.0, 1.0), tintRgb, 0.17), step(tintIdx, 14.5));
     float3 albedo = tex.rgb * Tint.rgb;
 
     float3 groundBounce = Ambient.rgb * float3(0.82, 0.75, 0.68);
-    float3 hemiAmb = lerp(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5);
+    float3 hemiAmb = lerp(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * vao;
 
     float ndl = dot(nrm, LightDir.xyz);
     float sh = evalSunShadow(wp, nrm);
     float shadowFactor = lerp(0.24, 1.0, sh);
-    float diff = saturate(ndl * 0.78 + 0.22) * shadowFactor;
+    float diff = saturate(ndl * 0.78 + 0.22) * shadowFactor * lerp(1.0, vao, 0.3);
 
     float3 toEye = EyeFog.xyz - wp;
     float dist = max(length(toEye), 0.001);
