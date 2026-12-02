@@ -551,6 +551,12 @@ class LeonidaGame : public Game {
     IDirect3DSurface9* sceneSurf = nullptr;
     IDirect3DTexture9* white = nullptr;
     Sound* jumpSound = nullptr;
+    Sound* ambSound = nullptr;
+    Sound* missionSound = nullptr;
+    float ambTimer = 0.0f;
+    struct StoryMarker { float x, y, z; uint32_t idx; };
+    std::vector<StoryMarker> storyMarkers;
+    size_t activeStoryIdx = 0;
 
     std::vector<Tile> tiles;
     std::vector<Inst> resident;
@@ -2974,6 +2980,33 @@ public:
             pcm[n] = int16_t(sinf(2 * kPi * (330 + 660 * t) * t) * env * 9000);
         }
         jumpSound = makeSound(pcm.data(), pcm.size(), 1, 48000);
+        // M52: authentic RAGE9 ADAT Opus audio extracted from audio.rpf (zero synthesized ambience)
+        ambSound = loadWav("audio/leonida_amb_0.wav");
+        missionSound = loadWav("audio/leonida_amb_1.wav");
+        if (ambSound) {
+            play(ambSound, 0.35f, 1.0f);
+            ambTimer = 18.2f;
+        }
+        // M52: authentic story000_script.rpf[0] mission locations across Leonida
+        {
+            std::vector<uint8_t> mb;
+            if (readFile("story_missions.txt", mb) && !mb.empty()) {
+                mb.push_back(0);
+                const char* cur = reinterpret_cast<const char*>(mb.data());
+                while (*cur) {
+                    const char* nl = strchr(cur, '\n');
+                    if (*cur != '#' && *cur != '\r' && *cur != '\n') {
+                        StoryMarker sm{};
+                        if (sscanf(cur, "%f %f %f %u", &sm.x, &sm.y, &sm.z, &sm.idx) == 4) {
+                            storyMarkers.push_back(sm);
+                        }
+                    }
+                    if (!nl) break;
+                    cur = nl + 1;
+                }
+                log("leonida: loaded %u authentic story000 mission markers", unsigned(storyMarkers.size()));
+            }
+        }
 
         if (const char* sp = getenv("E360_SPAWN")) {
             float sx = pos.x, sz = pos.z, syaw = camYaw, spitch = camPitch;
@@ -3023,6 +3056,24 @@ public:
         if (p.hit(Back)) quit();
         if (p.hit(X)) hudMode = (hudMode + 1) % 3;
         if (p.hit(LB) && activeVehicle < 0) activeChar = 1 - activeChar;
+        if (ambSound) {
+            ambTimer -= dt;
+            if (ambTimer <= 0.0f) {
+                play(ambSound, 0.35f, 1.0f);
+                ambTimer = 18.2f;
+            }
+        }
+        if (!storyMarkers.empty()) {
+            const StoryMarker& sm = storyMarkers[activeStoryIdx];
+            const float dx = pos.x - sm.x, dz = pos.z - sm.z;
+            if (dx * dx + dz * dz < 18.0f * 18.0f) {
+                if (missionSound) play(missionSound, 0.55f, 1.0f);
+                activeStoryIdx = (activeStoryIdx + 1) % storyMarkers.size();
+                log("leonida: reached authentic story000 marker #%u -> next #%u (%.1f, %.1f)",
+                    sm.idx, storyMarkers[activeStoryIdx].idx,
+                    storyMarkers[activeStoryIdx].x, storyMarkers[activeStoryIdx].z);
+            }
+        }
         if (p.hit(Y)) toggleVehicle();
 
         camYaw += p.rx * 2.5f * dt;
@@ -3834,6 +3885,23 @@ public:
                 drawRect(vx - 4.0f, vy - 4.0f, 8.0f, 8.0f, Black);
                 drawRect(vx - 3.0f, vy - 3.0f, 6.0f, 6.0f, vehicles[vi].blipColor);
             }
+        }
+
+        // M52: Plot active authentic story000_script.rpf[0] mission blip (clamped to radar edge if distant)
+        if (!storyMarkers.empty()) {
+            const StoryMarker& sm = storyMarkers[activeStoryIdx];
+            float mx = 0.0f, my = 0.0f;
+            if (!toRadar(sm.x, sm.z, mx, my)) {
+                const float dx = sm.x - pos.x, dz = sm.z - pos.z;
+                const float cs = cosf(camYaw), sn = sinf(camYaw);
+                const float lx = dx * cs - dz * sn;
+                const float lz = dx * sn + dz * cs;
+                const float ang = atan2f(lx, -lz);
+                mx = clampf(cx + sinf(ang) * (rw * 0.45f), rx + 7.0f, rx + rw - 7.0f);
+                my = clampf(cy - cosf(ang) * (rh * 0.45f), ry + 7.0f, ry + rh - 7.0f);
+            }
+            drawRect(mx - 5.0f, my - 5.0f, 10.0f, 10.0f, Black);
+            drawRect(mx - 4.0f, my - 4.0f, 8.0f, 8.0f, rgba(255, 212, 48, 255));
         }
 
         // Crisp white/gold player heading chevron
