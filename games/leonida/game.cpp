@@ -502,7 +502,7 @@ void frustumPlanes(const Mat4& vp, float planes[6][4]) {
 }  // namespace
 
 class LeonidaGame : public Game {
-    Mesh cube, shadowQuad, fsQuad, lodMesh[kLodCount];
+    Mesh cube, shadowQuad, fsQuad, oceanQuad, lodMesh[kLodCount];
     CharRig chars[2];
     SkinnedRig skinnedChars[2];
     SkinnedRig npcRigs[6];
@@ -550,6 +550,7 @@ class LeonidaGame : public Game {
     IDirect3DTexture9* sceneRT = nullptr;
     IDirect3DSurface9* sceneSurf = nullptr;
     IDirect3DTexture9* white = nullptr;
+    IDirect3DTexture9* oceanTex = nullptr;
     Sound* jumpSound = nullptr;
     Sound* ambSound = nullptr;
     Sound* missionSound = nullptr;
@@ -2840,6 +2841,12 @@ public:
             shadowQuad.create(sv, si);
         }
         {
+            std::vector<Vertex> ov;
+            std::vector<uint16_t> oi;
+            addQuad(ov, oi, {0.0f, 0.0f, 0.0f}, {3500.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 3500.0f}, {0.0f, 1.0f, 0.0f}, 140.0f);
+            oceanQuad.create(ov, oi);
+        }
+        {
             // Fullscreen clip-space quad: (-1,+1)->(0,0) top-left, (+1,-1)->(1,1) bottom-right
             std::vector<Vertex> fv = {
                 {-1.0f, +1.0f, 0.0f, 0, 0, 1, 0.0f, 0.0f},
@@ -2908,6 +2915,26 @@ public:
         uint32_t one[16];
         for (uint32_t& t : one) t = 0xFFFFFFFFu;
         white = createTexture(4, 4, one);
+        {
+            // M56: 128x128 seamless tropical Leonida ocean wave texture (turquoise-cerulean Atlantic/Keys water)
+            std::vector<uint32_t> opx(128 * 128);
+            for (int y = 0; y < 128; ++y) {
+                const float v = float(y) * (2.0f * kPi / 128.0f);
+                for (int x = 0; x < 128; ++x) {
+                    const float u = float(x) * (2.0f * kPi / 128.0f);
+                    float w = 0.50f * sinf(u * 2.0f + v * 1.0f)
+                            + 0.30f * sinf(u * 5.0f - v * 3.0f + 1.2f)
+                            + 0.20f * cosf(u * 8.0f + v * 7.0f - 0.7f);
+                    float crest = clampf((w + 1.0f) * 0.5f, 0.0f, 1.0f);
+                    float foam = crest > 0.86f ? (crest - 0.86f) * 4.0f : 0.0f;
+                    uint8_t r = uint8_t(clampf(22.0f + crest * 34.0f + foam * 140.0f, 0.0f, 255.0f));
+                    uint8_t g = uint8_t(clampf(118.0f + crest * 56.0f + foam * 85.0f, 0.0f, 255.0f));
+                    uint8_t b = uint8_t(clampf(148.0f + crest * 54.0f + foam * 60.0f, 0.0f, 255.0f));
+                    opx[size_t(y) * 128 + size_t(x)] = rgba(r, g, b, 230);
+                }
+            }
+            oceanTex = createTexture(128, 128, opx.data());
+        }
 
         // Load real 21-bone skinned Lucia, Jason, and 6 varied Vice City NPCs (keeping legacy .e3m as fallback)
         loadSkinnedRig(skinnedChars[0], "models/characters/lucia.e3s", true);
@@ -3235,6 +3262,29 @@ public:
         d->SetIndices(fsQuad.ib);
         d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, fsQuad.vertices, 0, fsQuad.triangles);
         statTotalGpuDraws++;
+    }
+
+    void drawOceanWater(Vec3 eye, Vec3 sunDir, const Mat4& viewProj) {
+        if (!oceanTex || !oceanQuad.vb) return;
+        IDirect3DDevice9* d = device();
+        const float wx = floorf(eye.x / 50.0f) * 50.0f;
+        const float wz = floorf(eye.z / 50.0f) * 50.0f;
+        d->SetRenderState(D3DRS_ZENABLE, TRUE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        Vec4 lDir{sunDir.x, sunDir.y, sunDir.z, 0.85f};
+        Vec4 lAmb{0.26f, 0.42f, 0.54f, 0.65f};
+        Vec4 zeroP{0.0f, 0.0f, 0.0f, 0.0f};
+        setPixelConstants(0, &lDir.x, 1);
+        setPixelConstants(2, &lAmb.x, 1);
+        setPixelConstants(12, &zeroP.x, 1);
+        drawMesh(oceanQuad, translation({wx, -0.25f, wz}), viewProj, oceanTex, {0.82f, 0.96f, 1.00f, 0.90f});
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
     }
 
     void drawContactShadow(Vec3 groundPos, float yawAng, float sx, float sz, float alpha, const Mat4& viewProj) {
@@ -3597,6 +3647,7 @@ public:
         setLight({sunDir, {1.02f, 0.95f, 0.85f}, {0.46f, 0.50f, 0.58f}});
 
         drawDistrict(eye, viewProj);
+        drawOceanWater(eye, sunDir, viewProj);
         drawVehicles(sunDir, eye, viewProj);
         if (activeVehicle < 0) {
             Vec3 footOrigin{pos.x, pos.y - kPlayerHalfH, pos.z};
