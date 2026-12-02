@@ -1,4 +1,5 @@
-// GLSL twin of lit.ps.hlsl (M41b 9-tap tent PCF shadow + subsurface skin-wrap + automotive reflection, Xenos xost-clean).
+// GLSL twin of lit.ps.hlsl (M41b 9-tap tent PCF shadow + subsurface skin-wrap + automotive reflection).
+// M41c Xenos xost-clean: helpers are token-pasting macros (no OpFunctionCall), masks are step() products.
 #version 450
 layout(location = 0) in vec3 vN;
 layout(location = 1) in vec2 vUV;
@@ -17,51 +18,38 @@ layout(binding = 0) uniform sampler2D Albedo;
 layout(binding = 1) uniform sampler2D ShadowMap;
 layout(location = 0) out vec4 outColor;
 
-float tapCmp(vec2 uv, float cmpZ) {
-    vec2 rg = texture(ShadowMap, uv).rg;
-    return (cmpZ <= (rg.x + rg.y * (1.0 / 255.0))) ? 1.0 : 0.0;
-}
-
-float tentShadow9(vec2 uv, float cmpZ) {
-    vec2 res = vec2(1280.0, 720.0);
-    vec2 invRes = vec2(1.0 / 1280.0, 1.0 / 720.0);
-    vec2 st = uv * res;
-    vec2 base = floor(st);
-    vec2 f = st - base;
-    float wx0 = (1.0 - f.x) * 0.5;
-    float wx1 = 0.5;
-    float wx2 = f.x * 0.5;
-    float wy0 = (1.0 - f.y) * 0.5;
-    float wy1 = 0.5;
-    float wy2 = f.y * 0.5;
-
-    float u0 = clamp((base.x - 0.5) * invRes.x, 0.001, 0.498);
-    float u1 = clamp((base.x + 0.5) * invRes.x, 0.001, 0.498);
-    float u2 = clamp((base.x + 1.5) * invRes.x, 0.001, 0.498);
-    float v0 = clamp((base.y - 0.5) * invRes.y, 0.001, 0.999);
-    float v1 = clamp((base.y + 0.5) * invRes.y, 0.001, 0.999);
-    float v2 = clamp((base.y + 1.5) * invRes.y, 0.001, 0.999);
-
-    float r0 = tapCmp(vec2(u0, v0), cmpZ) * wx0 + tapCmp(vec2(u1, v0), cmpZ) * wx1 + tapCmp(vec2(u2, v0), cmpZ) * wx2;
-    float r1 = tapCmp(vec2(u0, v1), cmpZ) * wx0 + tapCmp(vec2(u1, v1), cmpZ) * wx1 + tapCmp(vec2(u2, v1), cmpZ) * wx2;
-    float r2 = tapCmp(vec2(u0, v2), cmpZ) * wx0 + tapCmp(vec2(u1, v2), cmpZ) * wx1 + tapCmp(vec2(u2, v2), cmpZ) * wx2;
-    return r0 * wy0 + r1 * wy1 + r2 * wy2;
-}
+#define SH_TAP(UU, VV, CZ) step((CZ), dot(texture(ShadowMap, vec2((UU), (VV))).rg, vec2(1.0, 1.0 / 255.0)))
+#define TENT9(OUT, UV, CZ, LOU, HIU, S) \
+    vec2 st##S = (UV) * vec2(1280.0, 720.0); \
+    vec2 bs##S = floor(st##S); \
+    vec2 fr##S = st##S - bs##S; \
+    vec2 w0##S = (vec2(1.0) - fr##S) * 0.5; \
+    vec2 w2##S = fr##S * 0.5; \
+    float ua##S = clamp((bs##S.x - 0.5) * (1.0 / 1280.0), LOU, HIU); \
+    float ub##S = clamp((bs##S.x + 0.5) * (1.0 / 1280.0), LOU, HIU); \
+    float uc##S = clamp((bs##S.x + 1.5) * (1.0 / 1280.0), LOU, HIU); \
+    float va##S = clamp((bs##S.y - 0.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float vb##S = clamp((bs##S.y + 0.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float vc##S = clamp((bs##S.y + 1.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float ra##S = SH_TAP(ua##S, va##S, CZ) * w0##S.x + SH_TAP(ub##S, va##S, CZ) * 0.5 + SH_TAP(uc##S, va##S, CZ) * w2##S.x; \
+    float rb##S = SH_TAP(ua##S, vb##S, CZ) * w0##S.x + SH_TAP(ub##S, vb##S, CZ) * 0.5 + SH_TAP(uc##S, vb##S, CZ) * w2##S.x; \
+    float rc##S = SH_TAP(ua##S, vc##S, CZ) * w0##S.x + SH_TAP(ub##S, vc##S, CZ) * 0.5 + SH_TAP(uc##S, vc##S, CZ) * w2##S.x; \
+    float OUT = ra##S * w0##S.y + rb##S * 0.5 + rc##S * w2##S.y;
 
 void main() {
     vec3 nrm = normalize(vN);
     vec4 tex = texture(Albedo, vUV);
     vec3 albedo = tex.rgb * Tint.rgb;
 
-    float isChar = (CharParams.y > 0.05) ? 1.0 : 0.0;
+    float isChar = step(0.05, CharParams.y);
     vec3 wpB = vWP + nrm * mix(0.035, 0.14, isChar) + LightDir.xyz * (0.12 * isChar);
     vec4 p4 = vec4(wpB, 1.0);
     float u0 = dot(p4, ShNear0);
     float v0 = dot(p4, ShNear1);
     float z0 = dot(p4, ShNear2) - mix(0.0020, 0.0042, isChar);
     float box0 = max(abs(u0 - 0.5), abs(v0 - 0.5));
-    float shNear = tentShadow9(vec2(u0 * 0.5, v0), z0);
-    float inNear = (box0 < 0.465 && z0 > 0.0 && z0 < 0.998 && CharParams.w > 0.0) ? 1.0 : 0.0;
+    TENT9(shNear, vec2(u0 * 0.5, v0), z0, 0.001, 0.498, NR)
+    float inNear = step(box0, 0.465) * step(0.00001, z0) * step(z0, 0.998) * step(0.0001, CharParams.w);
     float sh = mix(1.0, shNear, inNear);
     float shadowFactor = mix(mix(0.38, 0.52, isChar), 1.0, sh);
 
@@ -103,7 +91,7 @@ void main() {
     float rs2 = reflSun * reflSun;
     float rs4 = rs2 * rs2;
     float rs16 = (rs4 * rs4) * (rs4 * rs4);
-    vec3 envRefl = envBase + LightCol.rgb * (rs16 * 0.55 * sh + FogHorizon.w * 0.0);
+    vec3 envRefl = envBase + LightCol.rgb * (rs16 * 0.55 * sh);
 
     vec3 lit = albedo * (hemiAmb + diffCol) + envRefl * fresnel + LightCol.rgb * (specTight + specBroad);
     vec3 over = max(lit - 0.58, 0.0);

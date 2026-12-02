@@ -1,4 +1,5 @@
-// GLSL twin of batch_cutout.ps.hlsl (M41b 9-tap continuous tent PCF shadow + smooth decal/cutout alpha, Xenos xost-clean).
+// GLSL twin of batch_cutout.ps.hlsl (M41b 9-tap continuous tent PCF shadow + smooth decal/cutout alpha).
+// M41c Xenos xost-clean: helpers are token-pasting macros (no OpFunctionCall), masks are step() products.
 #version 450
 layout(location = 0) in vec3 vN;
 layout(location = 1) in vec2 vUV;
@@ -19,36 +20,23 @@ layout(binding = 0) uniform sampler2D Albedo;
 layout(binding = 1) uniform sampler2D ShadowMap;
 layout(location = 0) out vec4 outColor;
 
-float tapCmp(vec2 uv, float cmpZ) {
-    vec2 rg = texture(ShadowMap, uv).rg;
-    return (cmpZ <= (rg.x + rg.y * (1.0 / 255.0))) ? 1.0 : 0.0;
-}
-
-float tentShadow9(vec2 uv, float cmpZ, float loU, float hiU) {
-    vec2 res = vec2(1280.0, 720.0);
-    vec2 invRes = vec2(1.0 / 1280.0, 1.0 / 720.0);
-    vec2 st = uv * res;
-    vec2 base = floor(st);
-    vec2 f = st - base;
-    float wx0 = (1.0 - f.x) * 0.5;
-    float wx1 = 0.5;
-    float wx2 = f.x * 0.5;
-    float wy0 = (1.0 - f.y) * 0.5;
-    float wy1 = 0.5;
-    float wy2 = f.y * 0.5;
-
-    float u0 = clamp((base.x - 0.5) * invRes.x, loU, hiU);
-    float u1 = clamp((base.x + 0.5) * invRes.x, loU, hiU);
-    float u2 = clamp((base.x + 1.5) * invRes.x, loU, hiU);
-    float v0 = clamp((base.y - 0.5) * invRes.y, 0.001, 0.999);
-    float v1 = clamp((base.y + 0.5) * invRes.y, 0.001, 0.999);
-    float v2 = clamp((base.y + 1.5) * invRes.y, 0.001, 0.999);
-
-    float r0 = tapCmp(vec2(u0, v0), cmpZ) * wx0 + tapCmp(vec2(u1, v0), cmpZ) * wx1 + tapCmp(vec2(u2, v0), cmpZ) * wx2;
-    float r1 = tapCmp(vec2(u0, v1), cmpZ) * wx0 + tapCmp(vec2(u1, v1), cmpZ) * wx1 + tapCmp(vec2(u2, v1), cmpZ) * wx2;
-    float r2 = tapCmp(vec2(u0, v2), cmpZ) * wx0 + tapCmp(vec2(u1, v2), cmpZ) * wx1 + tapCmp(vec2(u2, v2), cmpZ) * wx2;
-    return r0 * wy0 + r1 * wy1 + r2 * wy2;
-}
+#define SH_TAP(UU, VV, CZ) step((CZ), dot(texture(ShadowMap, vec2((UU), (VV))).rg, vec2(1.0, 1.0 / 255.0)))
+#define TENT9(OUT, UV, CZ, LOU, HIU, S) \
+    vec2 st##S = (UV) * vec2(1280.0, 720.0); \
+    vec2 bs##S = floor(st##S); \
+    vec2 fr##S = st##S - bs##S; \
+    vec2 w0##S = (vec2(1.0) - fr##S) * 0.5; \
+    vec2 w2##S = fr##S * 0.5; \
+    float ua##S = clamp((bs##S.x - 0.5) * (1.0 / 1280.0), LOU, HIU); \
+    float ub##S = clamp((bs##S.x + 0.5) * (1.0 / 1280.0), LOU, HIU); \
+    float uc##S = clamp((bs##S.x + 1.5) * (1.0 / 1280.0), LOU, HIU); \
+    float va##S = clamp((bs##S.y - 0.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float vb##S = clamp((bs##S.y + 0.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float vc##S = clamp((bs##S.y + 1.5) * (1.0 / 720.0), 0.001, 0.999); \
+    float ra##S = SH_TAP(ua##S, va##S, CZ) * w0##S.x + SH_TAP(ub##S, va##S, CZ) * 0.5 + SH_TAP(uc##S, va##S, CZ) * w2##S.x; \
+    float rb##S = SH_TAP(ua##S, vb##S, CZ) * w0##S.x + SH_TAP(ub##S, vb##S, CZ) * 0.5 + SH_TAP(uc##S, vb##S, CZ) * w2##S.x; \
+    float rc##S = SH_TAP(ua##S, vc##S, CZ) * w0##S.x + SH_TAP(ub##S, vc##S, CZ) * 0.5 + SH_TAP(uc##S, vc##S, CZ) * w2##S.x; \
+    float OUT = ra##S * w0##S.y + rb##S * 0.5 + rc##S * w2##S.y;
 
 void main() {
     vec4 tex = texture(Albedo, vUV);
@@ -62,7 +50,7 @@ void main() {
     float v0 = dot(p4, ShNear1);
     float z0 = dot(p4, ShNear2) - 0.0022;
     float box0 = max(abs(u0 - 0.5), abs(v0 - 0.5));
-    float shNear = tentShadow9(vec2(u0 * 0.5, v0), z0, 0.001, 0.498);
+    TENT9(shNear, vec2(u0 * 0.5, v0), z0, 0.001, 0.498, NR)
 
     vec3 wpF = vWP + nrm * 0.16;
     vec4 pf = vec4(wpF, 1.0);
@@ -70,14 +58,14 @@ void main() {
     float v1 = dot(pf, ShFar1);
     float z1 = dot(pf, ShFar2) - 0.0045;
     float box1 = max(abs(u1 - 0.5), abs(v1 - 0.5));
-    float shFarRaw = tentShadow9(vec2(0.5 + u1 * 0.5, v1), z1, 0.502, 0.999);
+    TENT9(shFarRaw, vec2(0.5 + u1 * 0.5, v1), z1, 0.502, 0.999, FR)
     float shNearBlended = mix(shNear, shFarRaw, clamp((box0 - 0.38) * 11.76, 0.0, 1.0));
     float shFar = mix(shFarRaw, 1.0, clamp((box1 - 0.39) * 11.76, 0.0, 1.0));
 
-    float inNear = (box0 < 0.465 && z0 > 0.0 && z0 < 0.998) ? 1.0 : 0.0;
-    float inFar  = (box1 < 0.475 && z1 > 0.0 && z1 < 0.998) ? 1.0 : 0.0;
+    float inNear = step(box0, 0.465) * step(0.00001, z0) * step(z0, 0.998);
+    float inFar  = step(box1, 0.475) * step(0.00001, z1) * step(z1, 0.998);
     float shCasc = mix(mix(1.0, shFar, inFar), shNearBlended, inNear);
-    float shEn   = (Ambient.w > 0.0) ? 1.0 : 0.0;
+    float shEn   = step(0.0001, Ambient.w);
     float sh     = mix(1.0, shCasc, shEn);
 
     vec3 groundBounce = Ambient.rgb * vec3(0.82, 0.75, 0.68);
@@ -105,7 +93,7 @@ void main() {
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
     vec3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
-    float isCut = (Tint.w > 0.5) ? 1.0 : 0.0;
+    float isCut = step(0.5001, Tint.w);
     float outAlpha = mix(tex.a, clamp((tex.a - 0.38) * 4.0, 0.0, 1.0), isCut);
     outColor = vec4(mix(graded, fogCol, fogAmt), outAlpha);
 }

@@ -92,6 +92,7 @@ struct State {
     IDirect3DIndexBuffer9* ib = nullptr;
     unsigned cursor = 0;                 // quads already used in vb since the last DISCARD
     Vertex quads[kMaxQuads * 4];
+    unsigned draws = 0;
     unsigned count = 0;                  // quads waiting in `quads`
     IDirect3DTexture9* texture = nullptr;
     bool batchPoint = false;
@@ -192,6 +193,7 @@ void flush() {
         d->SetStreamSource(0, g->vb, 0, sizeof(Vertex));
         d->SetIndices(g->ib);
         d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, INT(g->cursor * 4), 0, g->count * 4, 0, g->count * 2);
+        ++g->draws;
         g->cursor += g->count;
     }
     g->count = 0;
@@ -260,6 +262,8 @@ void end2D() {
     flush();
     g->open = false;
 }
+
+unsigned draw2DCallCount() { return g ? g->draws : 0; }
 
 void setBlend(Blend mode) { if (g) g->blend = mode; }
 void setSpriteFilter(bool linear) { if (g) g->linear = linear; }

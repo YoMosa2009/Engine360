@@ -41,6 +41,7 @@ IDirect3DTexture9* whiteTexture();  // 4x4 opaque white
 enum class Blend { Alpha, Additive, Opaque };
 void begin2D();
 void end2D();
+unsigned draw2DCallCount();           // cumulative submitted 2D batches
 void setBlend(Blend mode);           // default Alpha (reset by begin2D)
 void setSpriteFilter(bool linear);   // default true; false = point sampling (pixel art); reset by begin2D
 

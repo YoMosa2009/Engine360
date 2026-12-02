@@ -32,7 +32,7 @@ namespace {
 constexpr float kTileSize = 512.0f;         // <GridAtlasInfo> grid step
 constexpr int kTileRadius = 1;              // 3x3 resident window
 constexpr int kTileBias = 1024;             // stableWorldTile indexes from 0; the map uses negative tiles
-constexpr unsigned kDrawBudget = 715;       // main-pass world draw cap so total GPU draws (main+shadow+chars+fxaa) stay <= 900 with 0 skips!
+constexpr unsigned kDrawBudget = 725;       // main-pass world budget, leaving 175 draws for other passes
 constexpr unsigned kShadowNearBudget = 64;  // tight near-cascade (+/-12.5 m, 3.6 cm/texel) shadow caster cap
 constexpr unsigned kShadowFarBudget = 32;   // mid-cascade (+/-54 m) shadow caster cap
 // M39/M41 near-camera HD texture tier (GTA V-style texture streaming): batches within kHdTexRange of the camera
@@ -52,6 +52,9 @@ constexpr int kCloseTerrainRadius = 1;      // 3x3 64 m HD/LOD terrain cells mer
 constexpr float kSmallLodDist = 60.0f;      // fallback boxes at or below this lodDist batch separately
 constexpr size_t kBatchMaxVerts = 65535;    // 16-bit indices
 constexpr float kPropMeshRange = 105.0f;
+constexpr float kDecalKeepDist = 40.0f;     // M41c: blended facade/ground decals on meshes beyond this are dropped at build time
+constexpr uint32_t kFarCutoutMinIdx = 90;   // M41c: cutout parts under 30 tris are dropped past 128 m (cellDist >= 2)
+constexpr uint32_t kMidCutoutMinIdx = 36;   // M41c: cutout parts under 12 tris are dropped past 64 m
 constexpr float kDefaultUvScale = 16.0f;
 
 struct Vertex { float px, py, pz, nx, ny, nz, u, v; };
@@ -215,7 +218,11 @@ struct CellBatch {
     Vec4 halfExt{1, 1, 1, 0};
     Vec4 tint{1, 1, 1, 1};
     uint64_t texHash = 0;  // real world texture (0 = palette/untextured); enables the M39/M41 HD tier
+    uint8_t kind = 0;      // M41c draw-budget diagnostics: see BatchKind
 };
+
+// M41c: which builder emitted a batch (budget breakdown in the frame log).
+enum BatchKind : uint8_t { kKindSheet = 0, kKindGround = 1, kKindSkyline = 2, kKindNear = 3, kKindQuad = 4, kKindProp = 5, kKindCount = 6 };
 
 // M41 21-bone seamless skinned character rig (.e3s E3S1 format)
 struct SkinnedVertSrc {
@@ -1050,6 +1057,7 @@ class LeonidaGame : public Game {
     unsigned statBudgetSkipped = 0, statFarLod = 0, statSkyDraws = 0;
     size_t statNodes = 0, batchBytes = 0;
     int hudMode = 1;
+    bool logDrawBudget = false;
     float fpsSmoothed = 30.0f;
 
     Vec3 pos{-1118.0f, 6.0f, -86.0f}, vel{};
@@ -1266,6 +1274,7 @@ class LeonidaGame : public Game {
         b.meshRange = meshRange;
         b.cutout = cutout;
         b.isSkyline = isSkyline;
+        b.kind = isSkyline ? kKindSkyline : kKindSheet;
         b.lodX = lodX, b.lodZ = lodZ;
         b.centerScale = {center.x, center.y, center.z, uvScale};
         b.halfExt = {half.x, half.y, half.z, 0.0f};
@@ -1399,6 +1408,7 @@ class LeonidaGame : public Game {
             if (batches.size() > closeBefore) {
                 batches.back().texHash = th;
                 batches.back().isGround = true;
+                batches.back().kind = kKindGround;
                 if (cut) {
                     batches.back().blended = true;
                     batches.back().tint.w = 0.03f;
@@ -1507,7 +1517,7 @@ class LeonidaGame : public Game {
                         bool cut = skyCutoutSet.count(mp.texHash) > 0;
                         IDirect3DTexture9* tex = skyTexFor(mp.texHash);
                         // Keep real .dds textures on skyline facades whenever available; fallback to proxyPalette only for tiny parts or missing tex
-                        if (tex && (cut || mp.idxCount >= 300 || !proxyPalette)) {
+                        if (tex && (cut || mp.idxCount >= 600 || !proxyPalette)) {
                             skyRefs.push_back({quad, cut, false, mp.texHash, tex, 0u, m, uint16_t(pi)});
                         } else if (proxyPalette) {
                             auto pit = proxySlots.find(mp.texHash);
@@ -1683,6 +1693,14 @@ class LeonidaGame : public Game {
                         for (size_t pi = 0; pi < am->parts.size(); pi++) {
                             const MeshPart& mp = am->parts[pi];
                             const bool cut = mp.texHash && (cutoutTexSet.count(mp.texHash) > 0 || decalTexSet.count(mp.texHash) > 0);
+                            // Cull distant mesh decals and small cutout parts before batching.
+                            // The close-terrain pass emits road markings independently.
+                            if (cut) {
+                                const bool isDecalPart = decalTexSet.count(mp.texHash) > 0 || mp.texHash == 0x0e5350d3d7cbb68dULL;
+                                if (isDecalPart && (cellDist >= 2 || dist2dSq > kDecalKeepDist * kDecalKeepDist)) continue;
+                                if (!isDecalPart && cellDist >= 2 && mp.idxCount < kFarCutoutMinIdx) continue;
+                                if (!isDecalPart && dist2dSq > 64.0f * 64.0f && mp.idxCount < kMidCutoutMinIdx) continue;
+                            }
                             IDirect3DTexture9* tex = mp.texHash ? worldTexFor(mp.texHash) : nullptr;
                             if (!cut && proxyPalette && (!tex || mp.idxCount < minTexIdx)) {
                                 auto pit = proxySlots.find(mp.texHash);
@@ -1766,6 +1784,7 @@ class LeonidaGame : public Game {
             const size_t batchesBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchAlways, 0, 0, cutout);
             if (batches.size() > batchesBefore) {
+                batches.back().kind = ((cellKey >> 60) == 1) ? kKindNear : kKindQuad;
                 if (tex && texKey > 1ULL) batches.back().texHash = texKey;
                 if (cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL)) {
                     batches.back().blended = true;
@@ -2246,6 +2265,7 @@ public:
     void configure(Config& c) override { c.title = "Leonida_X360"; }
 
     bool init() override {
+        logDrawBudget = getenv("E360_LOG_DRAW_BUDGET") != nullptr;
         std::vector<Vertex> v;
         std::vector<uint16_t> i;
         const float h = 0.5f;
@@ -2988,10 +3008,13 @@ public:
         }
         if (backSurf) backSurf->Release();
 
+        const unsigned hudBefore = draw2DCallCount();
         drawHud();
-        if (frameIndex() <= 5 || frameIndex() % 15 == 0) {
-            log("leonida: m41 gpu_draws=%u (world=%u shadow=%u) <= 900 budget",
-                statTotalGpuDraws, statDraws, statShadowDraws);
+        const unsigned hudDraws = draw2DCallCount() - hudBefore;
+        statTotalGpuDraws += hudDraws;
+        if (logDrawBudget || frameIndex() <= 5 || frameIndex() % 15 == 0) {
+            log("leonida: frame %u gpu_draws=%u (world=%u shadow=%u hud=%u) budgetskip=%u",
+                unsigned(frameIndex()), statTotalGpuDraws, statDraws, statShadowDraws, hudDraws, statBudgetSkipped);
         }
     }
 
@@ -3043,7 +3066,18 @@ public:
 
         IDirect3DTexture9* boundTex = nullptr;
         bool boundCutout = false, blending = false;
+        unsigned visK[kKindCount] = {}, skipK[kKindCount] = {}, visPal = 0, visCut = 0, visBlend = 0, visQuadCut = 0, visQuadBlend = 0;
         for (const auto& e : drawOrder) {
+            {
+                const CellBatch& sb = batches[e.second];
+                visK[sb.kind < kKindCount ? sb.kind : 0]++;
+                if (sb.tex == proxyPalette) visPal++;
+                if (sb.cutout) visCut++;
+                if (sb.blended) visBlend++;
+                if (sb.kind == kKindQuad && sb.cutout) visQuadCut++;
+                if (sb.kind == kKindQuad && sb.blended) visQuadBlend++;
+                if (statDraws >= kDrawBudget) skipK[sb.kind < kKindCount ? sb.kind : 0]++;
+            }
             if (statDraws >= kDrawBudget) { statBudgetSkipped++; continue; }
             const CellBatch& b = batches[e.second];
             if (b.blended != blending) {
@@ -3100,6 +3134,11 @@ public:
                 statCandidates, statCulledDist, statDraws, statTexDraws, statSkyDraws, statInstances, statTriangles,
                 statFarLod, statBudgetSkipped, unsigned(batchBytes / 1024), statHdDraws, unsigned(hdBytes / 1024),
                 statHdLoads, statHdEvicts);
+        if (frameIndex() <= 5 || frameIndex() % 15 == 0)
+            log("leonida: m41c visible sheet %u ground %u sky %u near %u quad %u (cut %u blend %u) prop %u | pal %u cut %u blend %u | "
+                "skipped sheet %u ground %u sky %u near %u quad %u prop %u",
+                visK[0], visK[1], visK[2], visK[3], visK[4], visQuadCut, visQuadBlend, visK[5], visPal, visCut, visBlend,
+                skipK[0], skipK[1], skipK[2], skipK[3], skipK[4], skipK[5]);
     }
 
     void drawStyledText(const Font* f, float x, float y, const char* text, uint32_t col, float sc = 1.0f) {
