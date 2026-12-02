@@ -3810,6 +3810,12 @@ public:
     }
 
     const char* currentZoneName() const {
+        if (pos.z < -1200.0f) return "LEONIDA KEYS";
+        if (pos.x < -2100.0f) return "PORT GELLHORN";
+        if (pos.x < -1600.0f && pos.z < -600.0f) return "GRASSRIVERS";
+        if (pos.z > 800.0f) return "AMBROSIA";
+        if (pos.x > -600.0f) return "OCEAN BEACH";
+        if (pos.x > -900.0f && pos.z < 120.0f) return "VICE BEACH";
         if (pos.z > 90.0f) return "CATALINA BLVD";
         if (pos.x < -1260.0f) return "VICE PORT DISTRICT";
         if (pos.z < -68.0f) return "OCEAN PROMENADE";
