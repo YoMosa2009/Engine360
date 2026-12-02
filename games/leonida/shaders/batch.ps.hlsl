@@ -104,15 +104,17 @@ float4 main(float4 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) 
     float3 toEye = EyeFog.xyz - wp;
     float dist = max(length(toEye), 0.001);
 
-    // High-frequency asphalt aggregate & concrete pore micro-detail on close horizontal ground (< 38 m)
-    float groundMask = saturate((nrm.y - 0.75) * 4.0) * saturate(1.0 - dist * (1.0 / 38.0));
+    // M44: extended mid-range asphalt aggregate & concrete pore micro-detail (up to 76 m)
+    float groundMask = saturate((nrm.y - 0.75) * 4.0) * saturate(1.0 - dist * (1.0 / 76.0));
     if (groundMask > 0.005) {
+        float closeMask = saturate(1.0 - dist * (1.0 / 28.0));
+        float n0 = valueNoise(wp.xz * 2.3) - 0.5;
         float n1 = valueNoise(wp.xz * 9.5) - 0.5;
         float n2 = valueNoise(wp.xz * 29.0) - 0.5;
         float n3 = hash21(floor(wp.xz * 64.0)) - 0.5;
-        float grain = (n1 * 0.45 + n2 * 0.38 + n3 * 0.25) * groundMask;
-        albedo = albedo * (1.0 + grain * 0.22);
-        nrm = normalize(nrm + float3(n2 * 0.14 * groundMask, 0.0, n1 * 0.14 * groundMask));
+        float grain = (n0 * 0.32 + n1 * 0.42 + (n2 * 0.36 + n3 * 0.24) * closeMask) * groundMask;
+        albedo = albedo * (1.0 + grain * 0.28);
+        nrm = normalize(nrm + float3((n1 * 0.12 + n2 * 0.14 * closeMask) * groundMask, 0.0, (n0 * 0.12 + n1 * 0.14 * closeMask) * groundMask));
     }
 
     float3 groundBounce = Ambient.rgb * float3(0.82, 0.75, 0.68);

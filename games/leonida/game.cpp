@@ -632,6 +632,47 @@ class LeonidaGame : public Game {
         log("leonida: skyline atlas %u atlases, %u textures", unsigned(skyAtlases.size()), unsigned(skyAtlasSlot.size()));
     }
 
+    // M44: map-wide blended decal atlases (append to skyAtlases so batch_atlas draw path & memory accounting are shared).
+    std::unordered_map<uint64_t, uint16_t> decalAtlasSlot;
+    bool decalAtlasRead = false;
+    void readDecalAtlases() {
+        decalAtlasRead = true;
+        if (getenv("E360_NO_DECAL_ATLAS")) return;
+        if (!skyAtlasRead) readSkyAtlases();
+        std::vector<uint8_t> bytes;
+        if (!readFile("textures/decal_atlas/atlas.txt", bytes)) return;
+        const size_t baseIdx = skyAtlases.size();
+        std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        size_t i = 0;
+        std::vector<std::pair<uint64_t, uint16_t>> slots;
+        while (i < text.size()) {
+            size_t e = text.find('\n', i);
+            if (e == std::string::npos) e = text.size();
+            std::string line = text.substr(i, e - i);
+            i = e + 1;
+            char fname[64] = {}, hex[20] = {};
+            int n = 0, w = 0, h = 0, perRow = 0, slot = 0, inner = 0, gutter = 0, cut = 0;
+            if (line.size() > 2 && line[0] == 'A' &&
+                sscanf(line.c_str() + 2, "%d %63s %d %d %d %d %d %d %d", &n, fname, &w, &h, &perRow, &slot, &inner, &gutter, &cut) == 9 &&
+                baseIdx + size_t(n) == skyAtlases.size() && skyAtlases.size() < 120 && w > 0 && h > 0 && perRow > 0) {
+                SkyAtlas at;
+                char path[96];
+                snprintf(path, sizeof path, "textures/decal_atlas/%s", fname);
+                at.tex = loadTexture(path);
+                at.cutout = true;
+                at.grid = {float(perRow), float(slot) / float(w), float(slot) / float(h), 0.0f};
+                at.inner = {float(gutter) / float(w), float(gutter) / float(h), float(inner) / float(w), float(inner) / float(h)};
+                skyAtlases.push_back(at);
+            } else if (line.size() > 2 && line[0] == 'T' && sscanf(line.c_str() + 2, "%19s %d %d", hex, &n, &slot) == 3 &&
+                       n >= 0 && baseIdx + size_t(n) < 120 && slot >= 0 && slot < 255) {
+                slots.push_back({strtoull(hex, nullptr, 16), uint16_t(((baseIdx + size_t(n)) << 8) | slot)});
+            }
+        }
+        for (const auto& s : slots)
+            if ((s.second >> 8) < skyAtlases.size() && skyAtlases[s.second >> 8].tex) decalAtlasSlot[s.first] = s.second;
+        log("leonida: decal atlas %u atlases, %u textures", unsigned(skyAtlases.size() - baseIdx), unsigned(decalAtlasSlot.size()));
+    }
+
     IDirect3DTexture9* proxyPalette = nullptr;
     std::unordered_map<uint64_t, unsigned> proxySlots;
     std::unordered_map<uint32_t, uint64_t> archMajorTex;
@@ -1596,12 +1637,16 @@ class LeonidaGame : public Game {
     void emitTerrainBatches() {
         if (!closeTerrainRead) readCloseTerrainManifests();
 
+        if (!decalAtlasRead) readDecalAtlases();
         struct ClosePartRef {
             bool cutout;
             uint64_t texHash;
             IDirect3DTexture9* tex;
             const ArchMesh* mesh;
             uint16_t partIdx;
+            int8_t atlas;
+            uint8_t slot;
+            float uShift, vShift;
         };
         std::vector<ClosePartRef> closeRefs;
         std::unordered_set<uint64_t> activeCloseCells;
@@ -1623,10 +1668,35 @@ class LeonidaGame : public Game {
                     cellLoaded = true;
                     for (size_t pi = 0; pi < m->parts.size(); ++pi) {
                         const MeshPart& mp = m->parts[pi];
-                        IDirect3DTexture9* tex = closeTexFor(mp.texHash);
-                        if (!tex) continue;
                         bool cut = (closeCutoutSet.count(mp.texHash) > 0) || (decalTexSet.count(mp.texHash) > 0);
-                        closeRefs.push_back({cut, mp.texHash, tex, m, uint16_t(pi)});
+                        int8_t dAtlas = -1;
+                        uint8_t dSlot = 0xFF;
+                        float dUs = 0.0f, dVs = 0.0f;
+                        IDirect3DTexture9* tex = nullptr;
+                        uint64_t keyHash = mp.texHash;
+                        if (cut) {
+                            auto dit = decalAtlasSlot.find(mp.texHash);
+                            if (dit != decalAtlasSlot.end()) {
+                                float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+                                for (uint32_t vk = 0; vk < mp.vCount; ++vk) {
+                                    const Vertex& c = m->v[mp.vFirst + vk];
+                                    u0 = fminf(u0, c.u), v0 = fminf(v0, c.v), u1 = fmaxf(u1, c.u), v1 = fmaxf(v1, c.v);
+                                }
+                                const float us = floorf(u0), vs = floorf(v0);
+                                if (u1 - us <= kSkyAtlasMaxUv && v1 - vs <= kSkyAtlasMaxUv) {
+                                    const int an = dit->second >> 8;
+                                    dAtlas = int8_t(an);
+                                    dSlot = uint8_t(dit->second & 0xFF);
+                                    dUs = us;
+                                    dVs = vs;
+                                    tex = skyAtlases[an].tex;
+                                    keyHash = (3ULL << 60) | uint64_t(an);
+                                }
+                            }
+                        }
+                        if (!tex) tex = closeTexFor(mp.texHash);
+                        if (!tex) continue;
+                        closeRefs.push_back({cut, keyHash, tex, m, uint16_t(pi), dAtlas, dSlot, dUs, dVs});
                         if (hgrid && !cut) {
                             for (uint32_t ik = 0; ik + 2 < mp.idxCount; ik += 3) {
                                 const Vertex& a = m->v[m->i[mp.firstIdx + ik]];
@@ -1669,13 +1739,16 @@ class LeonidaGame : public Game {
 
         std::vector<Vertex> v;
         std::vector<uint16_t> idx;
+        std::vector<uint8_t> slotTag;
         size_t ci = 0;
         while (ci < closeRefs.size()) {
             const bool cut = closeRefs[ci].cutout;
             const uint64_t th = closeRefs[ci].texHash;
+            const int8_t atlas = closeRefs[ci].atlas;
             IDirect3DTexture9* tex = closeRefs[ci].tex;
             v.clear();
             idx.clear();
+            slotTag.clear();
             Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
             const size_t sphStart = hdSpheres.size();
             size_t cj = ci;
@@ -1684,30 +1757,35 @@ class LeonidaGame : public Game {
                 const MeshPart& mp = m->parts[closeRefs[cj].partIdx];
                 if (v.size() + mp.vCount > kBatchMaxVerts) break;
                 const uint16_t base = uint16_t(v.size());
+                const uint8_t sl = closeRefs[cj].slot;
+                const float us = closeRefs[cj].uShift, vs = closeRefs[cj].vShift;
                 Vec3 plo{1e30f, 1e30f, 1e30f}, phi{-1e30f, -1e30f, -1e30f};
                 for (uint32_t vk = 0; vk < mp.vCount; ++vk) {
                     Vertex sv = m->v[mp.vFirst + vk];
                     if (cut) sv.py += 0.010f; // lift ground decals cleanly above asphalt to eliminate z-fighting
+                    if (atlas >= 0) { sv.u -= us; sv.v -= vs; slotTag.push_back(sl); }
                     v.push_back(sv);
                     lo = {fminf(lo.x, sv.px), fminf(lo.y, sv.py), fminf(lo.z, sv.pz)};
                     hi = {fmaxf(hi.x, sv.px), fmaxf(hi.y, sv.py), fmaxf(hi.z, sv.pz)};
                     plo = {fminf(plo.x, sv.px), fminf(plo.y, sv.py), fminf(plo.z, sv.pz)};
                     phi = {fmaxf(phi.x, sv.px), fmaxf(phi.y, sv.py), fmaxf(phi.z, sv.pz)};
                 }
-                if (mp.vCount) hdSpheres.push_back({(plo.x + phi.x) * 0.5f, (plo.y + phi.y) * 0.5f, (plo.z + phi.z) * 0.5f,
-                                                    length(phi - plo) * 0.5f});
+                if (mp.vCount && atlas < 0) hdSpheres.push_back({(plo.x + phi.x) * 0.5f, (plo.y + phi.y) * 0.5f, (plo.z + phi.z) * 0.5f,
+                                                                 length(phi - plo) * 0.5f});
                 for (uint32_t ik = 0; ik < mp.idxCount; ++ik) {
                     idx.push_back(uint16_t(base + (m->i[mp.firstIdx + ik] - mp.vFirst)));
                 }
             }
             if (cj == ci) { ++ci; continue; }
             const size_t closeBefore = batches.size();
-            emitCompactBatch(v, idx, lo, hi, 260.0f, 0, tex, {1, 1, 1, 1}, kBatchAlways, 0, 0, cut);
+            emitCompactBatch(v, idx, lo, hi, 260.0f, 0, tex, {1, 1, 1, 1}, kBatchAlways, 0, 0, cut, kPropMeshRange, false,
+                             atlas >= 0 ? &slotTag : nullptr);
             if (batches.size() == closeBefore) hdSpheres.resize(sphStart);
             if (batches.size() > closeBefore) {
                 batches.back().sphFirst = uint32_t(sphStart);
                 batches.back().sphCount = uint32_t(hdSpheres.size() - sphStart);
-                batches.back().texHash = th;
+                batches.back().texHash = (atlas >= 0) ? 0ULL : th;
+                batches.back().atlas = atlas;
                 batches.back().isGround = true;
                 batches.back().kind = kKindGround;
                 if (cut) {
@@ -1972,6 +2050,9 @@ class LeonidaGame : public Game {
             unsigned palSlot;
             const ArchMesh* am;
             IDirect3DTexture9* tex;
+            int8_t atlas;
+            uint8_t slot;
+            float uShift, vShift;
         };
         struct FarInstItem {
             unsigned paletteSlot;
@@ -2037,22 +2118,42 @@ class LeonidaGame : public Game {
                             const bool cut = mp.texHash && (cutoutTexSet.count(mp.texHash) > 0 || decalTexSet.count(mp.texHash) > 0);
                             // Cull distant mesh decals and small cutout parts before batching.
                             // The close-terrain pass emits road markings independently.
+                            bool isDecalPart = false;
                             if (cut) {
-                                const bool isDecalPart = decalTexSet.count(mp.texHash) > 0 || mp.texHash == 0x0e5350d3d7cbb68dULL;
+                                isDecalPart = decalTexSet.count(mp.texHash) > 0 || mp.texHash == 0x0e5350d3d7cbb68dULL;
                                 if (isDecalPart && (cellDist >= 2 || dist2dSq > kDecalKeepDist * kDecalKeepDist)) continue;
                                 if (!isDecalPart && cellDist >= 2 && mp.idxCount < kFarCutoutMinIdx) continue;
                                 if (!isDecalPart && dist2dSq > 64.0f * 64.0f && mp.idxCount < kMidCutoutMinIdx) continue;
+                            }
+                            // M44: route blended decals into map-wide decal atlases (saves ~70-80 near decal draws!).
+                            if (isDecalPart) {
+                                auto dit = decalAtlasSlot.find(mp.texHash);
+                                if (dit != decalAtlasSlot.end()) {
+                                    float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+                                    for (uint32_t vk = 0; vk < mp.vCount; ++vk) {
+                                        const Vertex& c = am->v[mp.vFirst + vk];
+                                        u0 = fminf(u0, c.u), v0 = fminf(v0, c.v), u1 = fmaxf(u1, c.u), v1 = fmaxf(v1, c.v);
+                                    }
+                                    const float us = floorf(u0), vs = floorf(v0);
+                                    if (u1 - us <= kSkyAtlasMaxUv && v1 - vs <= kSkyAtlasMaxUv) {
+                                        const int an = dit->second >> 8;
+                                        meshItems.push_back({blockKey, (3ULL << 60) | uint64_t(an), id, uint16_t(pi), true, false, 0u,
+                                                             am, skyAtlases[an].tex, int8_t(an), uint8_t(dit->second & 0xFF), us, vs});
+                                        anyTex = true;
+                                        continue;
+                                    }
+                                }
                             }
                             IDirect3DTexture9* tex = mp.texHash ? worldTexFor(mp.texHash) : nullptr;
                             if (!cut && proxyPalette && (!tex || mp.idxCount < minTexIdx)) {
                                 auto pit = proxySlots.find(mp.texHash);
                                 unsigned pslot = (pit != proxySlots.end()) ? pit->second : 0u;
-                                meshItems.push_back({blockKey, 1ULL, id, uint16_t(pi), false, true, pslot, am, proxyPalette});
+                                meshItems.push_back({blockKey, 1ULL, id, uint16_t(pi), false, true, pslot, am, proxyPalette, int8_t(-1), uint8_t(0xFF), 0.0f, 0.0f});
                                 if (mp.texHash) anyTex = true;
                             } else {
                                 if (tex) anyTex = true;
                                 uint64_t texKey = tex ? mp.texHash : 0ULL;
-                                meshItems.push_back({blockKey, texKey, id, uint16_t(pi), tex && cut, false, 0u, am, tex});
+                                meshItems.push_back({blockKey, texKey, id, uint16_t(pi), tex && cut, false, 0u, am, tex, int8_t(-1), uint8_t(0xFF), 0.0f, 0.0f});
                             }
                         }
                         // M42/M43 merged shadow casters: 32 m caster grid so the near cascade (+/-12.5 m) culls 75% of the
@@ -2105,6 +2206,7 @@ class LeonidaGame : public Game {
             const uint64_t cellKey = meshItems[i].cellKey;
             const bool cutout = meshItems[i].cutout;
             const uint64_t texKey = meshItems[i].texKey;
+            const int8_t atlas = meshItems[i].atlas;
             IDirect3DTexture9* tex = meshItems[i].tex;
             v.clear();
             idx.clear();
@@ -2127,7 +2229,9 @@ class LeonidaGame : public Game {
                 const float palU = (float(pslot % paletteWidth) + 0.5f) / float(paletteWidth);
                 const float palV = (float(pslot / paletteWidth) + 0.5f) / float(paletteWidth);
                 const uint16_t base = uint16_t(v.size());
-                const bool isDecal = cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL);
+                const bool isDecal = (atlas >= 0) || (cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL));
+                const uint8_t dSlot = meshItems[j].slot;
+                const float dUs = meshItems[j].uShift, dVs = meshItems[j].vShift;
                 // M42 facade tint: one pastel stucco tint per 24 m building footprint for pale neutral wall textures.
                 unsigned tintIdx = 15u;
                 if (kFacadeTint && !usePal && !cutout && n.radius >= kTintMinRadius && neutralWallTex.count(mp.texHash)) {
@@ -2135,7 +2239,7 @@ class LeonidaGame : public Game {
                     const uint32_t gz = uint32_t(int(floorf(n.center.z / 24.0f)) + 0x8000);
                     tintIdx = ((gx * 73856093u) ^ (gz * 19349663u)) % 15u;
                 }
-                if (meshItems[j].id != sphId) {
+                if (atlas < 0 && meshItems[j].id != sphId) {
                     if (sphId != 0xFFFFFFFFu)
                         hdSpheres.push_back({(slo.x + shi.x) * 0.5f, (slo.y + shi.y) * 0.5f, (slo.z + shi.z) * 0.5f,
                                              length(shi - slo) * 0.5f});
@@ -2147,12 +2251,18 @@ class LeonidaGame : public Game {
                     Vec3 p = transformPoint({c.px, c.py, c.pz}, n.meshWorld);
                     Vec3 nn = normalize(transformDir({c.nx, c.ny, c.nz}, n.meshWorld));
                     if (cutout) p = p + nn * (isDecal ? 0.008f : 0.003f); // prevent co-planar architectural decal z-fighting
-                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, usePal ? palU : c.u, usePal ? palV : c.v});
+                    const float uu = (atlas >= 0) ? (c.u - dUs) : (usePal ? palU : c.u);
+                    const float vv = (atlas >= 0) ? (c.v - dVs) : (usePal ? palV : c.v);
+                    v.push_back({p.x, p.y, p.z, nn.x, nn.y, nn.z, uu, vv});
                     slo = {fminf(slo.x, p.x), fminf(slo.y, p.y), fminf(slo.z, p.z)};
                     shi = {fmaxf(shi.x, p.x), fmaxf(shi.y, p.y), fmaxf(shi.z, p.z)};
-                    const float nLen = sqrtf(c.nx * c.nx + c.ny * c.ny + c.nz * c.nz);
-                    const float aoV = (nLen > 0.2f && nLen < 0.995f) ? nLen : 1.0f;
-                    aoTag.push_back(uint8_t((tintIdx << 4) | unsigned(aoV * 15.0f + 0.5f)));
+                    if (atlas >= 0) {
+                        aoTag.push_back(dSlot);
+                    } else {
+                        const float nLen = sqrtf(c.nx * c.nx + c.ny * c.ny + c.nz * c.nz);
+                        const float aoV = (nLen > 0.2f && nLen < 0.995f) ? nLen : 1.0f;
+                        aoTag.push_back(uint8_t((tintIdx << 4) | unsigned(aoV * 15.0f + 0.5f)));
+                    }
                     lo = {fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z)};
                     hi = {fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z)};
                 }
@@ -2172,14 +2282,15 @@ class LeonidaGame : public Game {
                 hdSpheres.push_back({(slo.x + shi.x) * 0.5f, (slo.y + shi.y) * 0.5f, (slo.z + shi.z) * 0.5f, length(shi - slo) * 0.5f});
             const size_t batchesBefore = batches.size();
             emitCompactBatch(v, idx, lo, hi, reach, unsigned(j - i), tex, tint, kBatchAlways, 0, 0, cutout, kPropMeshRange,
-                             false, kVertexAo ? &aoTag : nullptr);
+                             false, (atlas >= 0 || kVertexAo) ? &aoTag : nullptr);
             if (batches.size() == batchesBefore) hdSpheres.resize(sphStart);
             if (batches.size() > batchesBefore) {
                 batches.back().sphFirst = uint32_t(sphStart);
                 batches.back().sphCount = uint32_t(hdSpheres.size() - sphStart);
                 batches.back().kind = ((cellKey >> 60) == 1) ? kKindNear : kKindQuad;
-                if (tex && texKey > 1ULL) batches.back().texHash = texKey;
-                if (cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL)) {
+                batches.back().atlas = atlas;
+                if (atlas < 0 && tex && texKey > 1ULL) batches.back().texHash = texKey;
+                if (atlas >= 0 || (cutout && (decalTexSet.count(texKey) > 0 || texKey == 0x0e5350d3d7cbb68dULL))) {
                     batches.back().blended = true;
                     batches.back().tint.w = 0.03f;
                 }

@@ -73,7 +73,8 @@ void main() {
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
     vec3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
-    vec4 result = vec4(mix(graded, fogCol, fogAmt), 1.0);
+    float isBlend = step(0.01, Tint.w) * step(Tint.w, 0.25);
+    vec4 result = vec4(mix(graded, fogCol, fogAmt), mix(1.0, tex.a, isBlend));
     if (tex.a < (0.42 * Tint.w)) discard;
     outColor = result;
 }

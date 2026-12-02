@@ -64,5 +64,6 @@ float4 main(float4 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) 
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
     float3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
-    return float4(lerp(graded, fogCol, fogAmt), 1.0);
+    float isBlend = step(0.01, Tint.w) * step(Tint.w, 0.25);
+    return float4(lerp(graded, fogCol, fogAmt), lerp(1.0, tex.a, isBlend));
 }

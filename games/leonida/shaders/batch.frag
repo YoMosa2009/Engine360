@@ -70,16 +70,20 @@ void main() {
     float dist = max(length(toEye), 0.001);
     float invDist = 1.0 / dist;
 
-    float groundMask = clamp((nrm0.y - 0.75) * 4.0, 0.0, 1.0) * clamp(1.0 - dist * (1.0 / 38.0), 0.0, 1.0);
+    // M44: extended mid-range asphalt aggregate & concrete pore micro-detail (up to 76 m)
+    float groundMask = clamp((nrm0.y - 0.75) * 4.0, 0.0, 1.0) * clamp(1.0 - dist * (1.0 / 76.0), 0.0, 1.0);
+    float closeMask = clamp(1.0 - dist * (1.0 / 28.0), 0.0, 1.0);
+    VNOISE(vn0, vWP.xz * 2.3, N0)
     VNOISE(vn1, vWP.xz * 9.5, N1)
     VNOISE(vn2, vWP.xz * 29.0, N2)
     HASH21(vh3, floor(vWP.xz * 64.0), N3)
+    float n0 = vn0 - 0.5;
     float n1 = vn1 - 0.5;
     float n2 = vn2 - 0.5;
     float n3 = vh3 - 0.5;
-    float grain = (n1 * 0.45 + n2 * 0.38 + n3 * 0.25) * groundMask;
-    vec3 albedo = albedo0 * (1.0 + grain * 0.22);
-    vec3 nrm = normalize(nrm0 + vec3(n2 * 0.14 * groundMask, 0.0, n1 * 0.14 * groundMask));
+    float grain = (n0 * 0.32 + n1 * 0.42 + (n2 * 0.36 + n3 * 0.24) * closeMask) * groundMask;
+    vec3 albedo = albedo0 * (1.0 + grain * 0.28);
+    vec3 nrm = normalize(nrm0 + vec3((n1 * 0.12 + n2 * 0.14 * closeMask) * groundMask, 0.0, (n0 * 0.12 + n1 * 0.14 * closeMask) * groundMask));
 
     vec3 wpB = vWP + nrm * 0.035;
     vec4 p4 = vec4(wpB, 1.0);
