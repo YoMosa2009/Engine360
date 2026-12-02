@@ -2677,24 +2677,24 @@ class LeonidaGame : public Game {
         localRot[5] = rotationX(headPitch * 0.45f) * rotationY(headLookY * 0.45f);
         localRot[6] = rotationX(headPitch * 0.55f) * rotationY(headLookY * 0.55f);
 
-        // 4. Clavicles, UpperArms (relaxed downward hang during idle instead of stiff A-pose!), Forearms & relaxed wrists
-        const float baseAdduct = rig.restArmAdduct * (1.0f - 0.30f * wAir) + idle * 0.13f - (wRun * 0.06f + wSprint * 0.10f);
+        // 4. Clavicles, UpperArms (M49c: relaxed GTA 5 natural arm hang beside ribcage, curved elbows & relaxed wrists), Forearms & wrists
+        const float baseAdduct = rig.restArmAdduct * (1.14f - 0.28f * wAir) - (wRun * 0.05f + wSprint * 0.08f);
         const float armSwingAmp = wWalk * 0.30f + wRun * 0.64f + wSprint * 0.90f;
-        const float lArmSwing = -s1 * armSwingAmp + wAir * 0.42f + idle * (0.04f + 0.020f * sinf(a.idleTime * 1.4f));
-        const float rArmSwing =  s1 * armSwingAmp + wAir * 0.42f + idle * (-0.03f - 0.020f * sinf(a.idleTime * 1.4f));
-        localRot[7]  = rotationZ(0.05f * idle + 0.03f) * rotationY(-s1 * 0.04f * loco);
-        localRot[11] = rotationZ(-0.05f * idle - 0.03f) * rotationY(-s1 * 0.04f * loco);
+        const float lArmSwing = -s1 * armSwingAmp + wAir * 0.42f + idle * (0.04f + 0.015f * sinf(a.idleTime * 1.4f));
+        const float rArmSwing =  s1 * armSwingAmp + wAir * 0.42f + idle * (-0.01f - 0.015f * sinf(a.idleTime * 1.4f));
+        localRot[7]  = rotationZ(0.045f * idle + 0.02f * loco) * rotationY(-s1 * 0.04f * loco);
+        localRot[11] = rotationZ(-0.045f * idle - 0.02f * loco) * rotationY(-s1 * 0.04f * loco);
         localRot[8]  = rotationZ(baseAdduct)  * rotationX(lArmSwing);
         localRot[12] = rotationZ(-baseAdduct) * rotationX(rArmSwing);
 
-        // Elbows bend forward naturally (+X rotation) and wrists relax inward during idle
-        const float elbowBase = idle * 0.22f + wWalk * 0.26f + wRun * 0.85f + wSprint * 1.15f + wAir * 0.62f;
+        // Elbows bend gently forward (+X) and slightly INWARD (+Z on L, -Z on R) so forearms hang naturally beside thighs
+        const float elbowBase = idle * 0.24f + wWalk * 0.28f + wRun * 0.85f + wSprint * 1.15f + wAir * 0.62f;
         const float lElbow = elbowBase + fmaxf(0.0f, lArmSwing) * 0.42f;
         const float rElbow = elbowBase + fmaxf(0.0f, rArmSwing) * 0.42f;
-        localRot[9]  = rotationX(lElbow) * rotationZ(-0.06f * idle);
-        localRot[13] = rotationX(rElbow) * rotationZ(0.06f * idle);
-        localRot[10] = rotationZ(0.14f * idle) * rotationX(0.08f * idle + 0.06f * loco);
-        localRot[14] = rotationZ(-0.14f * idle) * rotationX(0.08f * idle + 0.06f * loco);
+        localRot[9]  = rotationX(lElbow) * rotationZ(0.08f * idle);
+        localRot[13] = rotationX(rElbow) * rotationZ(-0.08f * idle);
+        localRot[10] = rotationZ(0.05f * idle) * rotationX(0.08f * idle + 0.06f * loco);
+        localRot[14] = rotationZ(-0.05f * idle) * rotationX(0.08f * idle + 0.06f * loco);
 
         // 5. Thighs, Calves (real knee bend + subtle idle contrapposto on left leg), and Feet
         const float thighAmp = wWalk * 0.42f + wRun * 0.70f + wSprint * 0.92f;
