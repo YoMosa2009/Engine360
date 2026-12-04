@@ -9,6 +9,7 @@ O main(I i) {
     O o;
     float3 wp = BatchCenter.xyz + i.p.xyz * BatchHalfExt.xyz;
     o.p = mul(float4(wp, 1.0), ViewProj);
+    o.p.z = min(o.p.z + BatchHalfExt.w * o.p.w, o.p.w * 0.99999);
     o.n = float4(i.n.xyz * 2.0 - 1.0, i.n.w);  // M42: w = baked vertex AO
     o.uv = i.uv * BatchCenter.w;
     o.wp = wp;

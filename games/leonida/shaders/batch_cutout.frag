@@ -1,7 +1,7 @@
-// GLSL twin of batch_cutout.ps.hlsl (M41b 9-tap continuous tent PCF shadow + smooth decal/cutout alpha).
-// M41c Xenos xost-clean: helpers are token-pasting macros (no OpFunctionCall), masks are step() products.
+// GLSL twin of batch_cutout.ps.hlsl (M61 true linear sRGB lighting + backlit foliage warmth + 9-tap tent PCF).
+// Xenos xost-clean: token-pasting macros, no &&/||/?:, interpolator extracts before discard.
 #version 450
-layout(location = 0) in vec4 vN;   // xyz normal, w baked vertex AO (M42)
+layout(location = 0) in vec4 vN;
 layout(location = 1) in vec2 vUV;
 layout(location = 2) in vec3 vWP;
 layout(location = 0) uniform vec4 LightDir;
@@ -44,11 +44,8 @@ void main() {
     float tagV = dot(vN, vec4(0.0, 0.0, 0.0, 255.0));
     float tintIdx = floor(tagV * (1.0 / 16.0) + 0.03);
     float vao = clamp((tagV - tintIdx * 16.0) * (1.0 / 15.0), 0.0, 1.0);
-    float tintHue = mix(0.015 + tintIdx * 0.013, 0.40 + (tintIdx - 11.0) * 0.04, step(10.5, tintIdx));
-    vec3 tintRgb = clamp(abs(fract(vec3(tintHue) + vec3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
-    vec3 tintMul = mix(vec3(1.0), mix(vec3(1.0), tintRgb, 0.17), step(tintIdx, 14.5));
-    if (tex.a < (0.42 * Tint.w)) discard;
     vec3 albedo = tex.rgb * Tint.rgb;
+    vec3 albLin = albedo * albedo;
 
     vec3 wpB = vWP + nrm * 0.035;
     vec4 p4 = vec4(wpB, 1.0);
@@ -58,11 +55,11 @@ void main() {
     float box0 = max(abs(u0 - 0.5), abs(v0 - 0.5));
     TENT9(shNear, vec2(u0 * 0.5, v0), z0, 0.001, 0.498, NR)
 
-    vec3 wpF = vWP + nrm * 0.16;
+    vec3 wpF = vWP + nrm * 0.22;
     vec4 pf = vec4(wpF, 1.0);
     float u1 = dot(pf, ShFar0);
     float v1 = dot(pf, ShFar1);
-    float z1 = dot(pf, ShFar2) - 0.0045;
+    float z1 = dot(pf, ShFar2) - 0.0052;
     float box1 = max(abs(u1 - 0.5), abs(v1 - 0.5));
     TENT9(shFarRaw, vec2(0.5 + u1 * 0.5, v1), z1, 0.502, 0.999, FR)
     float shNearBlended = mix(shNear, shFarRaw, clamp((box0 - 0.38) * 11.76, 0.0, 1.0));
@@ -74,32 +71,35 @@ void main() {
     float shEn   = step(0.0001, Ambient.w);
     float sh     = mix(1.0, shCasc, shEn);
 
-    vec3 groundBounce = Ambient.rgb * vec3(0.82, 0.75, 0.68);
-    vec3 hemiAmb = mix(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * vao;
+    vec3 groundBounce = Ambient.rgb * vec3(1.12, 0.86, 0.62);
+    vec3 hemiAmb = mix(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * mix(0.60, 1.0, vao);
 
     float ndl = dot(nrm, LightDir.xyz);
-    float shadowFactor = mix(0.24, 1.0, sh);
-    float diff = clamp(ndl * 0.78 + 0.22, 0.0, 1.0) * shadowFactor * mix(1.0, vao, 0.3);
+    float shadowFactor = mix(0.12, 1.0, sh);
+    float diff = clamp(ndl * 0.72 + 0.28, 0.0, 1.0) * shadowFactor * mix(1.0, vao, 0.30);
 
     vec3 toEye = EyeFog.xyz - vWP;
     float dist = max(length(toEye), 0.001);
-
-    vec3 lit = albedo * (hemiAmb + LightCol.rgb * diff);
-    vec3 over = max(lit - 0.58, 0.0);
-    vec3 toned = min(lit, vec3(0.58)) + (over / (over + 0.42)) * 0.42;
-    vec3 punchyRaw = (toned - 0.38) * 1.10 + 0.38;
-    vec3 punchy = mix(toned * 0.94, punchyRaw, clamp(toned * 4.5, 0.0, 1.0));
-    float lum = dot(punchy, vec3(0.299, 0.587, 0.114));
-    vec3 graded = clamp(mix(vec3(lum), punchy, 1.14), 0.0, 1.0);
-
-    float fogDist = max(dist - FogHorizon.w, 0.0) * EyeFog.w;
-    float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.82);
-    vec3 rayDir = (vWP - EyeFog.xyz) * (1.0 / dist);
+    float invDist = 1.0 / dist;
+    vec3 rayDir = (vWP - EyeFog.xyz) * invDist;
     float sunAlign = clamp(dot(rayDir, LightDir.xyz), 0.0, 1.0);
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
-    vec3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
     float isCut = step(0.5001, Tint.w);
+    // Subtle warm backlit translucency on palm fronds & hedges looking toward the sun
+    float leafBack = sa4 * 0.16 * sh * isCut;
+
+    vec3 linCol = albLin * (hemiAmb + LightCol.rgb * (diff + leafBack));
+    vec3 x = linCol * 0.56;
+    vec3 toned = clamp((x * (x * 2.51 + vec3(0.03))) / (x * (x * 2.43 + vec3(0.59)) + vec3(0.14)), 0.0, 1.0);
+    float lum = dot(toned, vec3(0.299, 0.587, 0.114));
+    vec3 graded = sqrt(clamp(mix(vec3(lum), toned, 1.14), 0.0, 1.0));
+
+    float fogDist = max(dist - FogHorizon.w, 0.0) * EyeFog.w;
+    float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.72);
+    vec3 fogCol = FogHorizon.rgb + vec3(0.24, 0.18, 0.10) * sa4;
     float outAlpha = mix(tex.a, clamp((tex.a - 0.38) * 4.0, 0.0, 1.0), isCut);
-    outColor = vec4(mix(graded, fogCol, fogAmt), outAlpha);
+    vec4 result = vec4(mix(graded, fogCol, fogAmt), outAlpha);
+    if (tex.a < (0.42 * Tint.w)) discard;
+    outColor = result;
 }

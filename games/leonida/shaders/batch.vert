@@ -13,7 +13,9 @@ layout(location = 1) out vec2 vUV;
 layout(location = 2) out vec3 vWP;
 void main() {
     vec3 wp = BatchCenter.xyz + inPos.xyz * BatchHalfExt.xyz;
-    gl_Position = vec4(wp, 1.0) * ViewProj;
+    vec4 clip = vec4(wp, 1.0) * ViewProj;
+    float cz = min(clip.z + BatchHalfExt.w * clip.w, clip.w * 0.99999);
+    gl_Position = vec4(clip.x, clip.y, cz, clip.w);
     vN = vec4(inNormal.xyz * 2.0 - 1.0, inNormal.w);
     vUV = inUV * BatchCenter.w;
     vWP = wp;

@@ -1,7 +1,6 @@
-// M41b Leonida world pixel shader:
-// - Continuous 9-tap tent sub-pixel bilinear PCF sun shadows (zero staircase pixelation!)
-// - Multi-octave world-space asphalt & concrete micro-aggregate surface detail within 38 m (fixes blurry 64 m LOD roads!)
-// - Smooth shadow-toe filmic grade + coastal horizon haze.
+// M61 Leonida world pixel shader (HLSL twin of batch.frag):
+// - True linear-space Vice City golden afternoon sunlight + cool coastal sky ambient
+// - Continuous 9-tap tent PCF sun shadows + authentic normal & ground detail maps + glass sky reflection
 float4 LightDir   : register(c0);
 float4 LightCol   : register(c1);
 float4 Ambient    : register(c2);
@@ -16,6 +15,10 @@ float4 ShFar1     : register(c10);
 float4 ShFar2     : register(c11);
 sampler2D Albedo    : register(s0);
 sampler2D ShadowMap : register(s1);
+sampler2D NormalMap : register(s2);
+sampler2D DetailMap : register(s3);
+float4 DetailParams : register(c15);
+float4 NrmParams  : register(c14);
 
 float tapCmp(float2 uv, float cmpZ) {
     float2 rg = tex2D(ShadowMap, uv).rg;
@@ -55,17 +58,17 @@ float evalSunShadow(float3 wp, float3 nrm) {
     if (box0 < 0.465 && z0 > 0.0 && z0 < 0.998) {
         float shN = tentShadow9(float2(u0 * 0.5, v0), z0, 0.001, 0.498);
         if (box0 < 0.38) return shN;
-        float3 wpM = wp + nrm * 0.16;
+        float3 wpM = wp + nrm * 0.25;
         float4 pm = float4(wpM, 1.0);
-        float um = dot(pm, ShFar0), vm = dot(pm, ShFar1), zm = dot(pm, ShFar2) - 0.0048;
+        float um = dot(pm, ShFar0), vm = dot(pm, ShFar1), zm = dot(pm, ShFar2) - 0.0055;
         float shM = tentShadow9(float2(0.5 + um * 0.5, vm), zm, 0.502, 0.999);
         return lerp(shN, shM, saturate((box0 - 0.38) * 11.76));
     }
-    float3 wpF = wp + nrm * 0.18;
+    float3 wpF = wp + nrm * 0.25;
     float4 pf = float4(wpF, 1.0);
     float u1 = dot(pf, ShFar0);
     float v1 = dot(pf, ShFar1);
-    float z1 = dot(pf, ShFar2) - 0.0050;
+    float z1 = dot(pf, ShFar2) - 0.0055;
     float box1 = max(abs(u1 - 0.5), abs(v1 - 0.5));
     if (box1 < 0.475 && z1 > 0.0 && z1 < 0.998) {
         float shF = tentShadow9(float2(0.5 + u1 * 0.5, v1), z1, 0.502, 0.999);
@@ -92,62 +95,91 @@ float valueNoise(float2 p) {
 }
 
 float4 main(float4 n : TEXCOORD0, float2 uv : TEXCOORD1, float3 wp : TEXCOORD2) : COLOR {
-    float3 nrm = normalize(n.xyz);
+    float3 nrm0 = normalize(n.xyz);
     float tagV = n.w * 255.0;
     float tintIdx = floor(tagV * (1.0 / 16.0) + 0.03);
     float vao = saturate((tagV - tintIdx * 16.0) * (1.0 / 15.0));
-    float tintHue = lerp(0.015 + tintIdx * 0.013, 0.40 + (tintIdx - 11.0) * 0.04, step(10.5, tintIdx));
+    float tintHue = lerp(0.06 + tintIdx * 0.008, 0.12 + (tintIdx - 11.0) * 0.02, step(10.5, tintIdx));
     float3 tintRgb = saturate(abs(frac(tintHue + float3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0);
-    float3 tintMul = lerp(float3(1.0, 1.0, 1.0), lerp(float3(1.0, 1.0, 1.0), tintRgb, 0.17), step(tintIdx, 14.5));
-    float3 albedo = tex2D(Albedo, uv).rgb * Tint.rgb * tintMul;
+    float3 tintMul = lerp(float3(1.0, 1.0, 1.0), lerp(float3(1.0, 1.0, 1.0), tintRgb, 0.055), step(tintIdx, 14.5));
+    float3 albedo0 = tex2D(Albedo, uv).rgb * Tint.rgb * tintMul;
 
     float3 toEye = EyeFog.xyz - wp;
     float dist = max(length(toEye), 0.001);
+    float invDist = 1.0 / dist;
 
-    // M44: extended mid-range asphalt aggregate & concrete pore micro-detail (up to 76 m)
-    float groundMask = saturate((nrm.y - 0.75) * 4.0) * saturate(1.0 - dist * (1.0 / 76.0));
-    if (groundMask > 0.005) {
-        float closeMask = saturate(1.0 - dist * (1.0 / 28.0));
-        float n0 = valueNoise(wp.xz * 2.3) - 0.5;
-        float n1 = valueNoise(wp.xz * 9.5) - 0.5;
-        float n2 = valueNoise(wp.xz * 29.0) - 0.5;
-        float n3 = hash21(floor(wp.xz * 64.0)) - 0.5;
-        float grain = (n0 * 0.32 + n1 * 0.42 + (n2 * 0.36 + n3 * 0.24) * closeMask) * groundMask;
-        albedo = albedo * (1.0 + grain * 0.28);
-        nrm = normalize(nrm + float3((n1 * 0.12 + n2 * 0.14 * closeMask) * groundMask, 0.0, (n0 * 0.12 + n1 * 0.14 * closeMask) * groundMask));
-    }
+    float groundMask = saturate((nrm0.y - 0.75) * 4.0) * saturate(1.0 - dist * (1.0 / 76.0));
+    float wallMask = saturate((0.65 - abs(nrm0.y)) * 2.5) * saturate(1.0 - dist * (1.0 / 54.0));
+    float closeMask = saturate(1.0 - dist * (1.0 / 12.0));
+    float2 rp1 = float2(wp.x * 0.80 - wp.z * 0.60, wp.x * 0.60 + wp.z * 0.80);
+    float2 wuv = float2(wp.x + wp.z, wp.y);
+    float n0 = valueNoise(wp.xz * 2.3) - 0.5;
+    float n1 = valueNoise(rp1 * 9.5) - 0.5;
+    float wn = (valueNoise(wuv * 6.5) - 0.5) * 0.55;
 
-    float3 groundBounce = Ambient.rgb * float3(0.82, 0.75, 0.68);
-    float cavAO = lerp(0.86, 1.0, saturate(nrm.y * 0.45 + 0.55));
+    float grassMask = saturate((albedo0.g - albedo0.b * 1.12) * 5.0) * groundMask;
+    float grain = (n0 * 0.24 + n1 * 0.36 * closeMask) * groundMask;
+    float grassTuft = (n0 * 0.30 + n1 * 0.38 * closeMask) * grassMask;
+    float wallGrain = wn * wallMask;
+    float3 albedoG = albedo0 * (1.0 + grain * 0.24 + grassTuft * 0.14 + wallGrain * 0.10);
+    float dt1 = tex2D(DetailMap, wp.xz * DetailParams.y).g - 0.5;
+    float3 albedo = lerp(albedoG, albedoG * float3(0.86, 1.04, 0.76), grassMask * 0.32) * (1.0 + dt1 * (DetailParams.x * groundMask * (1.0 - grassMask)));
+    float3 albLin = albedo * albedo;
+    float bumpGain = groundMask + grassMask * 0.35;
+    float3 nrmP = normalize(nrm0 + float3(n1 * 0.10 * bumpGain + wallGrain * 0.06, wallGrain * 0.04, (n0 * 0.08 + n1 * 0.12 * closeMask) * bumpGain));
+
+    float3 dpx = ddx(wp);
+    float3 dpy = ddy(wp);
+    float2 dux = ddx(uv);
+    float2 duy = ddy(uv);
+    float3 dp2p = dpy.yzx * nrm0.zxy - dpy.zxy * nrm0.yzx;
+    float3 dp1p = nrm0.yzx * dpx.zxy - nrm0.zxy * dpx.yzx;
+    float3 tT = dp2p * dux.x + dp1p * duy.x;
+    float3 tB = dp2p * dux.y + dp1p * duy.y;
+    float tInv = 1.0 / sqrt(max(max(dot(tT, tT), dot(tB, tB)), 1e-12));
+    float3 tn = tex2D(NormalMap, uv).xyz * 2.0 - 1.0;
+    float nmFade = NrmParams.x * saturate(1.0 - dist * (1.0 / 70.0));
+    float3 nmW = (tT * tn.x + tB * (tn.y * NrmParams.y)) * tInv + nrm0 * tn.z;
+    float3 nrm = normalize(nrmP + (normalize(nmW) - nrm0) * nmFade);
+
+    float3 groundBounce = Ambient.rgb * float3(1.52, 0.98, 0.50);
+    float cavAO = lerp(0.68, 1.0, saturate(nrm.y * 0.5 + 0.5));
     float3 hemiAmb = lerp(groundBounce, Ambient.rgb, nrm.y * 0.5 + 0.5) * (cavAO * vao);
 
     float ndl = dot(nrm, LightDir.xyz);
     float sh = (ndl > -0.05) ? evalSunShadow(wp, nrm) : 0.0;
-    float shadowFactor = lerp(0.24, 1.0, sh);
-    float diff = saturate(ndl * 0.88 + 0.12) * saturate(ndl * 3.2 + 0.22) * shadowFactor * lerp(1.0, vao, 0.3);
+    float shadowFactor = lerp(0.06, 1.0, sh);
+    float diff = saturate(ndl) * shadowFactor * lerp(1.0, vao, 0.40);
 
-    float3 viewDir = toEye * (1.0 / dist);
+    float3 viewDir = toEye * invDist;
     float3 halfV = normalize(LightDir.xyz + viewDir);
     float nh = saturate(dot(nrm, halfV));
     float nh2 = nh * nh;
     float nh4 = nh2 * nh2;
     float nh16 = (nh4 * nh4) * (nh4 * nh4);
-    float spec = nh16 * (LightDir.w + groundMask * 0.08) * saturate(ndl) * sh;
 
-    float3 lit = albedo * (hemiAmb + LightCol.rgb * diff) + LightCol.rgb * spec;
-    float3 over = max(lit - 0.58, 0.0);
-    float3 toned = min(lit, 0.58) + (over / (over + 0.42)) * 0.42;
-    float3 punchyRaw = (toned - 0.38) * 1.10 + 0.38;
-    float3 punchy = lerp(toned * 0.94, punchyRaw, saturate(toned * 4.5));
-    float lum = dot(punchy, float3(0.299, 0.587, 0.114));
-    float3 graded = saturate(lerp(float3(lum, lum, lum), punchy, 1.14));
+    float ndv = saturate(dot(nrm, viewDir));
+    float f1 = 1.0 - ndv;
+    float f2 = f1 * f1;
+    float f4 = f2 * f2;
+    float albLum = dot(albedo, float3(0.299, 0.587, 0.114));
+    float glassM = saturate((0.54 - albLum) * 2.4) * saturate((albedo.b - albedo.r * 0.88) * 5.0 + 0.28) * saturate((0.45 - abs(nrm.y)) * 3.0);
+    float spec = (nh16 * (LightDir.w * 0.42 + groundMask * 0.16) + (nh16 * nh16) * (glassM * 1.15)) * saturate(ndl) * sh;
+    float reflWt = (f4 * (0.04 + wallMask * 0.03) + glassM * (0.18 + 0.52 * f2 * f1)) * vao;
+    float3 envSky = lerp(float3(0.36, 0.62, 0.90), float3(0.06, 0.24, 0.66), saturate(nrm.y * 0.5 + 0.45));
+    float3 linCol = albLin * (hemiAmb + LightCol.rgb * diff) + LightCol.rgb * spec + envSky * reflWt;
+
+    float3 x = linCol * 0.66;
+    float3 toned = saturate((x * (x * 2.51 + 0.03)) / (x * (x * 2.43 + 0.59) + 0.14));
+    float lum = dot(toned, float3(0.299, 0.587, 0.114));
+    float3 graded = sqrt(saturate(lerp(float3(lum, lum, lum), toned, 1.20)));
 
     float fogDist = max(dist - FogHorizon.w, 0.0) * EyeFog.w;
-    float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.82);
-    float3 rayDir = (wp - EyeFog.xyz) * (1.0 / dist);
+    float fogAmt = clamp(fogDist / (1.0 + fogDist), 0.0, 0.62);
+    float3 rayDir = (wp - EyeFog.xyz) * invDist;
     float sunAlign = saturate(dot(rayDir, LightDir.xyz));
     float sa2 = sunAlign * sunAlign;
     float sa4 = sa2 * sa2;
-    float3 fogCol = FogHorizon.rgb + LightCol.rgb * (sa4 * 0.14);
+    float3 fogCol = FogHorizon.rgb + float3(0.32, 0.22, 0.08) * sa4;
     return float4(lerp(graded, fogCol, fogAmt), 1.0);
 }
